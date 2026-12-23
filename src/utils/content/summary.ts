@@ -1,6 +1,7 @@
 import type { ProviderConfig } from "@/types/config/provider"
-import { logger } from "@/utils/logger"
 import { requestText } from "@/utils/providers/request"
+import { getRequestErrorMeta } from "@/utils/request/retry-policy"
+import { recordTranslationDiagnostic } from "@/utils/request/translation-diagnostics"
 import { cleanText } from "./utils"
 
 /**
@@ -10,6 +11,7 @@ export async function generateArticleSummary(
   title: string,
   textContent: string,
   providerConfig: ProviderConfig,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const preparedText = cleanText(textContent)
 
@@ -17,23 +19,21 @@ export async function generateArticleSummary(
     return null
   }
 
-  try {
-    const prompt = `Summarize the following article in 2-3 sentences. Focus on the main topic and key points. Return ONLY the summary, no explanations or formatting.
+  const prompt = `Summarize the following article in 2-3 sentences. Focus on the main topic and key points. Return ONLY the summary, no explanations or formatting.
 
 Title: ${title}
 
 Content:
 ${preparedText}`
 
-    const summary = await requestText(providerConfig, { prompt, temperature: providerConfig.temperature })
-
-    const cleanedSummary = summary.trim()
-    logger.info("Generated article summary:", `${cleanedSummary.slice(0, 100)}...`)
-
-    return cleanedSummary
+  try {
+    const summary = await requestText(providerConfig, { prompt, temperature: providerConfig.temperature }, { signal })
+    return summary.trim()
   }
   catch (error) {
-    logger.error("Failed to generate article summary:", error)
+    const { statusCode } = getRequestErrorMeta(error)
+    recordTranslationDiagnostic("summary-failure", { status: statusCode ?? 0 }, signal)
+    signal?.throwIfAborted()
     return null
   }
 }

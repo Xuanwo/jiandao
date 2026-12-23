@@ -2,6 +2,7 @@ import type { ProviderConfig, RequestApi } from "@/types/config/provider"
 import { DEFAULT_BASE_URLS, DEFAULT_REQUEST_API } from "@/types/config/provider"
 import { describeErrorBody } from "@/utils/error/extract-message"
 import { attachRequestErrorMeta } from "@/utils/request/retry-policy"
+import { recordTranslationDiagnostic } from "@/utils/request/translation-diagnostics"
 
 /**
  * One text request to a translation service, sent as the service's own API
@@ -218,14 +219,26 @@ export async function requestText(provider: ProviderConfig, request: TextRequest
   const api = resolveRequestApi(provider)
   const { url, headers, body } = prepareRequest(provider, request)
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal: init?.signal,
-  })
-
-  const responseText = await response.text()
+  const startedAt = Date.now()
+  const serializedBody = JSON.stringify(body)
+  recordTranslationDiagnostic("http-start", { characters: serializedBody.length }, init?.signal)
+  let response: Response
+  let responseText: string
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: serializedBody,
+      signal: init?.signal,
+    })
+    recordTranslationDiagnostic("http-headers", { durationMs: Date.now() - startedAt, status: response.status }, init?.signal)
+    responseText = await response.text()
+    recordTranslationDiagnostic("http-complete", { durationMs: Date.now() - startedAt, status: response.status, characters: responseText.length }, init?.signal)
+  }
+  catch (error) {
+    recordTranslationDiagnostic("http-failure", { durationMs: Date.now() - startedAt, aborted: Number(init?.signal?.aborted ?? false) }, init?.signal)
+    throw error
+  }
   if (!response.ok) {
     const responseHeaders = Object.fromEntries(response.headers.entries())
     const message = describeErrorBody(responseText, `${response.status} ${response.statusText}`.trim())

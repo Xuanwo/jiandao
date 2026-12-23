@@ -158,6 +158,7 @@ describe("translation queue helpers", () => {
       "Page title",
       "page body",
       llmProvider,
+      expect.any(AbortSignal),
     )
   })
 })

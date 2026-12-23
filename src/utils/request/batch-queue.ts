@@ -1,4 +1,5 @@
 import { getRandomUUID } from "@/utils/crypto-polyfill"
+import { recordTranslationDiagnostic } from "./translation-diagnostics"
 
 export class BatchCountMismatchError extends Error {
   constructor(expected: number, got: number, results: unknown[]) {
@@ -177,6 +178,11 @@ export class BatchQueue<T, R> {
       return
 
     this.pendingBatchMap.delete(batchKey)
+    recordTranslationDiagnostic("batch-dispatch", {
+      waitMs: Date.now() - pendingBatch.createdAt,
+      items: pendingBatch.tasks.length,
+      characters: pendingBatch.totalCharacters,
+    })
 
     void this.executeBatchWithRetry(pendingBatch.tasks, batchKey, pendingBatch.limitKey, 0)
   }
@@ -206,6 +212,7 @@ export class BatchQueue<T, R> {
       }
 
       if (tasks.length > 1) {
+        recordTranslationDiagnostic("batch-split", { items: tasks.length, retry: retryCount })
         this.shrinkLimits(limitKey, tasks)
         const middle = Math.ceil(tasks.length / 2)
         await Promise.all([

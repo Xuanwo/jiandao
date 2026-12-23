@@ -1,12 +1,14 @@
 import type { Pace } from "./pace"
-import type { RequestRetryPolicy } from "./retry-policy"
+import type { RequestErrorMeta, RequestRetryPolicy } from "./retry-policy"
 import { getRandomUUID } from "@/utils/crypto-polyfill"
 import { BinaryHeapPQ } from "./priority-queue"
-import { defaultRequestRetryPolicy, getRequestErrorMeta } from "./retry-policy"
+import { attachRequestErrorMeta, defaultRequestRetryPolicy, getRequestErrorMeta } from "./retry-policy"
+import { bindTranslationDiagnosticAttempt, recordTranslationDiagnostic } from "./translation-diagnostics"
 
 export interface RequestTask {
   id: string
-  thunk: () => Promise<any>
+  thunk: (signal: AbortSignal) => Promise<any>
+  controller?: AbortController
   promise: Promise<any>
   resolve: (value: any) => void
   reject: (error: any) => void
@@ -16,7 +18,9 @@ export interface RequestTask {
   drained: boolean
 }
 
-type QueuedRequestTask = RequestTask & { hash: string }
+type QueuedRequestTask = RequestTask & { hash: string, diagnosticId: number }
+
+let nextDiagnosticId = 0
 
 export interface QueueOptions {
   rate: number // tokens/sec
@@ -51,7 +55,7 @@ export class RequestQueue {
     this.waitingQueue = new BinaryHeapPQ<QueuedRequestTask>()
   }
 
-  enqueue<T>(thunk: () => Promise<T>, scheduleAt: number, hash: string): Promise<T> {
+  enqueue<T>(thunk: (signal: AbortSignal) => Promise<T>, scheduleAt: number, hash: string): Promise<T> {
     const duplicateTask = this.duplicateTask(hash)
     if (duplicateTask) {
       // console.info(`🔄 Found duplicate task for hash: ${hash}, returning existing promise`)
@@ -67,6 +71,7 @@ export class RequestQueue {
 
     const task: QueuedRequestTask = {
       id: getRandomUUID(),
+      diagnosticId: ++nextDiagnosticId,
       hash,
       thunk,
       promise,
@@ -80,6 +85,7 @@ export class RequestQueue {
 
     this.waitingTasks.set(hash, task)
     this.waitingQueue.push(task, scheduleAt)
+    recordTranslationDiagnostic("queue-enqueue", { task: task.diagnosticId, waiting: this.waitingTasks.size, inFlight: this.executingTasks.size })
 
     // console.info(`✅ Task ${task.id} added to queue. Queue size: ${this.waitingQueue.size()}, waiting: ${this.waitingTasks.size}, executing: ${this.executingTasks.size}`)
 
@@ -139,19 +145,31 @@ export class RequestQueue {
     // console.info(`🏃 Starting execution of task ${task.id} (attempt ${task.retryCount + 1}) at ${Date.now()}`)
 
     let timeoutId: NodeJS.Timeout | null = null
+    const controller = new AbortController()
+    task.controller = controller
+    const startedAt = Date.now()
+    bindTranslationDiagnosticAttempt(controller.signal, task.diagnosticId, task.retryCount + 1)
+    recordTranslationDiagnostic("queue-start", {
+      waitMs: startedAt - task.createdAt,
+      waiting: this.waitingTasks.size,
+      inFlight: this.executingTasks.size,
+      rate: this.rate,
+    }, controller.signal)
 
     try {
       // Create a timeout promise
       const timeoutPromise = new Promise((_, reject) => {
         timeoutId = setTimeout(() => {
           // console.info(`⏰ Task ${task.id} timed out after ${this.options.timeoutMs}ms`)
-          reject(new Error(`Task ${task.id} timed out after ${this.options.timeoutMs}ms`))
+          // Retrying an expired local deadline would prolong a stalled translation.
+          reject(attachRequestErrorMeta(new Error(`Task ${task.id} timed out after ${this.options.timeoutMs}ms`), { kind: "timeout", isRetryable: false }))
+          controller.abort()
         }, this.options.timeoutMs)
       })
 
       // Race between the actual task and timeout
       const result = await Promise.race([
-        task.thunk(),
+        task.thunk(controller.signal),
         timeoutPromise,
       ])
 
@@ -162,8 +180,9 @@ export class RequestQueue {
       }
 
       // console.info(`✅ Task ${task.id} completed successfully at ${Date.now()}`)
-      this.recordSuccess()
       if (!task.drained) {
+        this.recordSuccess()
+        recordTranslationDiagnostic("queue-success", { durationMs: Date.now() - startedAt }, controller.signal)
         task.resolve(result)
       }
     }
@@ -180,9 +199,16 @@ export class RequestQueue {
         return
       }
 
-      this.recordFailure(error)
+      const meta = getRequestErrorMeta(error)
+      this.recordFailure(meta)
 
       const now = Date.now()
+      recordTranslationDiagnostic("queue-failure", {
+        durationMs: now - startedAt,
+        status: meta.statusCode ?? 0,
+        timeout: Number(meta.kind === "timeout"),
+        network: Number(meta.kind === "network"),
+      }, controller.signal)
       const decision = this.retryPolicy.decide(error, {
         retryCount: task.retryCount,
         maxRetries: this.options.maxRetries,
@@ -196,13 +222,14 @@ export class RequestQueue {
         // Schedule retry
         const retryAt = now + decision.delayMs
         task.scheduleAt = retryAt
+        task.createdAt = now
+        recordTranslationDiagnostic("queue-retry", { delayMs: decision.delayMs, nextAttempt: task.retryCount + 1 }, controller.signal)
 
         // console.warn(`🔄 Retrying task ${task.id} (attempt ${task.retryCount}/${this.options.maxRetries}) after ${Math.round(decision.delayMs)}ms`)
 
         // Move task back to waiting queue for retry
         this.waitingTasks.set(task.hash, task)
         this.waitingQueue.push(task, retryAt)
-        this.schedule()
       }
       else {
         // Max retries exceeded, reject the promise
@@ -221,6 +248,7 @@ export class RequestQueue {
         clearTimeout(timeoutId)
       }
 
+      task.controller = undefined
       if (this.executingTasks.get(task.hash) === task) {
         this.executingTasks.delete(task.hash)
       }
@@ -237,21 +265,23 @@ export class RequestQueue {
   }
 
   private failCurrentBacklog(error: unknown) {
+    recordTranslationDiagnostic("queue-drained", {
+      waiting: this.waitingTasks.size,
+      inFlight: this.executingTasks.size,
+    })
+    const backlog = [...this.waitingTasks.values(), ...this.executingTasks.values()]
+    // Abort listeners can enqueue synchronously. Detach the old backlog first.
+    this.waitingTasks.clear()
+    this.waitingQueue.clear()
+    this.executingTasks.clear()
     if (this.nextScheduleTimer) {
       clearTimeout(this.nextScheduleTimer)
       this.nextScheduleTimer = null
     }
 
-    for (const task of this.waitingTasks.values()) {
+    for (const task of backlog) {
       this.rejectDrainedTask(task, error)
     }
-    this.waitingTasks.clear()
-    this.waitingQueue.clear()
-
-    for (const task of this.executingTasks.values()) {
-      this.rejectDrainedTask(task, error)
-    }
-    this.executingTasks.clear()
   }
 
   private rejectDrainedTask(task: QueuedRequestTask, error: unknown) {
@@ -261,17 +291,17 @@ export class RequestQueue {
 
     task.drained = true
     task.reject(error)
+    task.controller?.abort()
   }
 
   private recordSuccess() {
     this.options.pace?.recordSuccess()
   }
 
-  private recordFailure(error: unknown) {
+  private recordFailure({ kind, statusCode }: RequestErrorMeta) {
     const pace = this.options.pace
     if (!pace)
       return
-    const { kind, statusCode } = getRequestErrorMeta(error)
     if (kind === "rate-limit" || kind === "timeout" || statusCode === 429) {
       this.refillTokens()
       pace.recordThrottle()

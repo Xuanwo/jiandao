@@ -276,21 +276,25 @@ describe("requestQueue – timeout handling", () => {
     vi.useFakeTimers()
     const q = new RequestQueue({
       ...baseConfig,
+      maxRetries: 2,
       timeoutMs: 2000,
     })
 
-    // Task that takes 3000ms (longer than 2000ms timeout)
-    const slowThunk = () => new Promise(resolve =>
-      setTimeout(resolve, 3000, "too-slow"),
-    )
+    let signal: AbortSignal | undefined
+    let calls = 0
+    const slowThunk = (attemptSignal: AbortSignal) => {
+      calls++
+      signal = attemptSignal
+      return new Promise(resolve => setTimeout(resolve, 3000, "too-slow"))
+    }
 
     const promise = q.enqueue(slowThunk, Date.now(), "slow")
-
-    // Advance to timeout
-    vi.advanceTimersByTime(2000)
-
-    await expect(promise).rejects.toThrow("Task")
-    await expect(promise).rejects.toThrow("timed out after 2000ms")
+    const rejection = expect(promise).rejects.toThrow("timed out after 2000ms")
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejection
+    expect(signal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(calls).toBe(1)
   })
 
   it("resolves task when it completes before timeout", async () => {
@@ -679,6 +683,57 @@ describe("requestQueue – retry policy and queue fail-fast drain", () => {
 
     await expect(firstPromise).rejects.toBe(rateLimitedError)
     await expect(newPromise).resolves.toBe("new success")
+  })
+
+  it.each([2, 3])("preserves tasks enqueued synchronously on abort (capacity %s)", async (capacity) => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, rate: 10, capacity })
+    const rateLimitedError = Object.assign(new Error("Too Many Requests"), { statusCode: 429 })
+    const oldDeferred = createDeferred<string>()
+    const newDeferred = createDeferred<string>()
+    let replacement: Promise<string> | undefined
+    let replacementCalls = 0
+    let duplicateCalls = 0
+    let waitingCalls = 0
+
+    const first = q.enqueue(() => Promise.reject(rateLimitedError), Date.now(), "first")
+    const old = q.enqueue((signal) => {
+      signal.addEventListener("abort", () => {
+        replacement = q.enqueue(() => {
+          replacementCalls++
+          return newDeferred.promise
+        }, Date.now(), "same")
+        replacement.catch(() => {})
+      }, { once: true })
+      return oldDeferred.promise
+    }, Date.now(), "same")
+    const waiting = q.enqueue(() => {
+      waitingCalls++
+      return Promise.resolve("waiting")
+    }, Date.now() + 1000, "waiting")
+    const drained = Promise.allSettled([first, old, waiting])
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await drained).toEqual(Array.from({ length: 3 }, () => ({ status: "rejected", reason: rateLimitedError })))
+    expect(waitingCalls).toBe(0)
+    expect(replacement).toBeDefined()
+    expect(replacement).not.toBe(old)
+    expect(replacementCalls).toBe(1)
+
+    oldDeferred.resolve("old success")
+    await vi.advanceTimersByTimeAsync(0)
+    const duplicate = q.enqueue(() => {
+      duplicateCalls++
+      return Promise.resolve("duplicate")
+    }, Date.now(), "same")
+    expect(duplicate).toBe(replacement)
+    expect(duplicateCalls).toBe(0)
+
+    newDeferred.resolve("new success")
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(duplicate).resolves.toBe("new success")
+    expect(replacementCalls).toBe(1)
+    expect(waitingCalls).toBe(0)
   })
 
   it.each([401, 403, 404])("drains the current backlog after a %s", async (statusCode) => {
