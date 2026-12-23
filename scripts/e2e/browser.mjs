@@ -19,12 +19,14 @@ export async function launchBrowser({ userDataDir = "", extension = extensionPat
   })
   // An empty path makes Playwright create a temporary profile and delete it on close.
   const useInstalledChrome = process.env.E2E_BROWSER === "chrome"
+  const env = { ...process.env, LANGUAGE: "en" }
+  delete env.TRANSLATION_PERF_KEY
   const context = await chromium.launchPersistentContext(userDataDir, {
     // Headless Chromium loads extensions; the headless shell does not.
     channel: useInstalledChrome ? "chrome" : "chromium",
     headless: true,
     // On Linux, Chromium takes the extension UI language from LANGUAGE. The tests find elements by their English names.
-    env: { ...process.env, LANGUAGE: "en" },
+    env,
     ...(useInstalledChrome
       ? { ignoreDefaultArgs: ["--disable-extensions"], locale: "en-US", args: ["--enable-unsafe-extension-debugging", "--lang=en-US", "-AppleLanguages=(en)"] }
       : { args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] }),
@@ -128,8 +130,8 @@ const SECRET_FIELD = /^(\s*- textbox "[^"]*(?:key|token|authorization|password)[
  * When E2E_ARTIFACTS names a directory, it also saves a screenshot of each
  * page there.
  */
-export async function reportFailure(test, context) {
-  if (!test.error || !context)
+export async function reportFailure(test, context, ...caughtErrors) {
+  if ((!caughtErrors.length && !test.error) || !context)
     return
   const events = browserEvents.get(context) ?? []
   test.diagnostic(`browser events (last ${events.length}):\n${events.join("\n") || "(none)"}`)

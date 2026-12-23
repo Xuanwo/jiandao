@@ -26,24 +26,41 @@ interface TranslationDiagnostic {
 // Enable for the current service worker lifetime in its DevTools console:
 // globalThis.jiandaoTranslationDiagnostics = []
 // Only fixed stage names and numeric measurements are kept in memory.
+// The array's dropped property counts eviction since this array was installed.
 const MAX_DIAGNOSTICS = 512
 const attempts = new WeakMap<AbortSignal, { task: number, attempt: number }>()
 
-function diagnosticsBuffer() {
-  return (globalThis as typeof globalThis & { jiandaoTranslationDiagnostics?: TranslationDiagnostic[] }).jiandaoTranslationDiagnostics
+type DiagnosticBuffer = TranslationDiagnostic[] & { dropped?: number }
+
+function diagnosticsBuffer(): DiagnosticBuffer | undefined {
+  const buffer = (globalThis as typeof globalThis & { jiandaoTranslationDiagnostics?: DiagnosticBuffer }).jiandaoTranslationDiagnostics
+  return Array.isArray(buffer) ? buffer : undefined
 }
 
 export function bindTranslationDiagnosticAttempt(signal: AbortSignal, task: number, attempt: number): void {
-  if (diagnosticsBuffer())
-    attempts.set(signal, { task, attempt })
+  try {
+    if (diagnosticsBuffer())
+      attempts.set(signal, { task, attempt })
+  }
+  catch {
+    // Optional diagnostics must never interrupt a request.
+  }
 }
 
 export function recordTranslationDiagnostic(stage: TranslationDiagnosticStage, metrics: Record<string, number> = {}, signal?: AbortSignal): void {
-  const diagnostics = diagnosticsBuffer()
-  if (!diagnostics)
-    return
+  try {
+    const diagnostics = diagnosticsBuffer()
+    if (!diagnostics)
+      return
 
-  if (diagnostics.length >= MAX_DIAGNOSTICS)
-    diagnostics.splice(0, diagnostics.length - MAX_DIAGNOSTICS + 1)
-  diagnostics.push({ stage, at: Date.now(), metrics: { ...(signal && attempts.get(signal)), ...metrics } })
+    if (diagnostics.length >= MAX_DIAGNOSTICS) {
+      const dropped = diagnostics.length - MAX_DIAGNOSTICS + 1
+      diagnostics.splice(0, dropped)
+      diagnostics.dropped = (diagnostics.dropped ?? 0) + dropped
+    }
+    diagnostics.push({ stage, at: Date.now(), metrics: { ...(signal && attempts.get(signal)), ...metrics } })
+  }
+  catch {
+    // A modified or frozen DevTools buffer must never interrupt a request.
+  }
 }
