@@ -2,9 +2,15 @@
 import { randomUUID } from "node:crypto"
 import { resolve } from "node:path"
 import process from "node:process"
-import { launchBrowser } from "./browser.mjs"
 import { OTHER_REQUEST_PREFIXES, startFakeService } from "./fake-service.mjs"
-import { completionMetrics, observeCompletionRequests, observePagePerformance, readTranslationDiagnostics } from "./translation-performance-helpers.mjs"
+
+// Playwright reads its debug namespace and file sink during module loading.
+// This standalone process must never log the credential-bearing protocol.
+delete process.env.DEBUG
+delete process.env.DEBUG_FILE
+delete process.env.PWDEBUG
+const { launchBrowser } = await import("./browser.mjs")
+const { completionMetrics, observeCompletionRequests, observePagePerformance, readTranslationDiagnostics, setProbeTranslation } = await import("./translation-performance-helpers.mjs")
 
 // Run against a fresh extension profile. Output contains only timing and counts.
 function milliseconds(name, fallback, minimum) {
@@ -34,7 +40,13 @@ const publicPages = new Map([
 ])
 
 try {
-  const base = new URL(origin ?? service.origin)
+  let base
+  try {
+    base = new URL(origin ?? service.origin)
+  }
+  catch {
+    throw new Error("TRANSLATION_PERF_ORIGIN must be an HTTP(S) base URL without credentials, query or fragment")
+  }
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw new Error("TRANSLATION_PERF_ORIGIN must be an HTTP(S) base URL without credentials, query or fragment")
   const baseURL = `${base.href.replace(/\/+$/, "")}/v1`
@@ -68,36 +80,33 @@ try {
         baseURL,
         model: process.env.TRANSLATION_PERF_MODEL ?? "group/deepseek-flash",
         body: { thinking: { type: "disabled" } },
+      }).catch(() => {
+        throw new Error("Performance service configuration failed")
       })
       const page = await context.newPage()
       const response = await page.goto(url, { waitUntil: "load", timeout: 45_000 }).catch(() => {
         throw new Error("Performance target navigation failed")
       })
       await page.bringToFront()
-      // The content script registers the emphasis highlight after it is initialized.
-      await page.waitForFunction(() => CSS.highlights.has("jiandao-word-prefix"), undefined, { timeout: 15_000 }).catch(() => {
-        throw new Error("Performance target did not initialize")
-      })
-      const measurements = await observePagePerformance(page)
+      // Confirm the actual extension listener is ready before measuring.
+      await setProbeTranslation(worker, page.url(), false)
+      const measurements = await observePagePerformance(page, extensionId)
       // Observe only extension-worker requests to the exact completion endpoint.
       const observer = observeCompletionRequests(context, extensionId, endpoint)
       const { startedAt } = observer
       // Exercise the same content-script message used by the popup's translate button.
-      await worker.evaluate(async (pageUrl) => {
-        const tab = (await chrome.tabs.query({})).find(tab => tab.url === pageUrl)
-        if (tab?.id === undefined)
-          throw new Error("Translation target tab is unavailable")
-        const reply = await chrome.tabs.sendMessage(tab.id, { kind: "jiandao-message", type: "askManagerToTogglePageTranslation", data: { enabled: true } })
-        if (!reply?.ok)
-          throw new Error("Translation could not start")
-      }, page.url())
-      // Count translation nodes across the DOM during this run. A zero spinner
-      // sample means triggered work has settled at that instant; lazy translation
-      // can discover more work when the reader scrolls or the page changes.
+      await setProbeTranslation(worker, page.url(), true)
+      // Sample connected extension-created nodes in the top document. The
+      // first insertion timestamp is independent of the one-second polling.
       const samples = []
-      while (Date.now() - startedAt < durationMs) {
-        const counts = await measurements.sample()
+      let firstTranslationMs = null
+      while (true) {
+        const { firstTranslationAt, ...counts } = await measurements.sample()
+        if (firstTranslationAt !== null)
+          firstTranslationMs = firstTranslationAt - startedAt
         samples.push({ ms: Date.now() - startedAt, ...counts })
+        if (Date.now() - startedAt >= durationMs)
+          break
         await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, durationMs - (Date.now() - startedAt)))))
       }
       // Local server timing is restricted to requests bearing the private,
@@ -122,6 +131,7 @@ try {
         page: publicPages.get(target) ?? `target-${index + 1}`,
         status: response?.status(),
         topology: measurements.topology,
+        firstTranslationMs,
         samples,
         ...observer.snapshot(),
         serverRequests,

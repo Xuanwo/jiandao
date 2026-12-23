@@ -1,21 +1,17 @@
+/* global chrome -- worker.evaluate runs in the extension service worker. */
+import { setTimeout } from "node:timers/promises"
 import { configureService, launchBrowser, pressTranslateShortcut, reportFailure } from "./browser.mjs"
-import { OTHER_REQUEST_PREFIXES, setupDocumentFor, startFakeService } from "./fake-service.mjs"
+import { OTHER_REQUEST_PREFIXES, parseCompletion, setupDocumentFor, startFakeService } from "./fake-service.mjs"
 
-// Parse only the message fields used for classification and size measurement.
-// JSON parse errors can contain request text, so never retain the exception.
 export function completionMetrics(body) {
-  try {
-    const { messages } = JSON.parse(body)
-    if (!Array.isArray(messages) || !messages.length || !messages.every(message => typeof message?.content === "string" && typeof message.role === "string"))
-      return undefined
-    const first = messages[0].content
-    const input = messages.at(-1).content
-    const kind = Object.entries(OTHER_REQUEST_PREFIXES).find(([, prefix]) => first.startsWith(prefix))?.[0] ?? "translation"
-    return { kind, inputCharacters: input.length, segments: input.split(/\n[ \t]*%%[ \t]*\n/).length }
-  }
-  catch {
+  const completion = parseCompletion(body)
+  if (!completion)
     return undefined
-  }
+  const { messages } = completion
+  const first = messages[0].content
+  const input = messages.at(-1).content
+  const kind = Object.entries(OTHER_REQUEST_PREFIXES).find(([, prefix]) => first.startsWith(prefix))?.[0] ?? "translation"
+  return { kind, inputCharacters: input.length, segments: input.split(/\n[ \t]*%%[ \t]*\n/).length }
 }
 
 export function observeCompletionRequests(context, extensionId, endpoint) {
@@ -56,12 +52,47 @@ export function observeCompletionRequests(context, extensionId, endpoint) {
   return { startedAt, snapshot: () => ({ requests: [...requests.values()], invalidRequests }) }
 }
 
-// A page can replace globals and DOM APIs in its main world. Keep the
-// observer and all measurements in a separate CDP execution context.
-export async function observePagePerformance(page) {
+// A fresh tab starts disabled. The popup's normal toggle message with
+// enabled=false acknowledges that the content-script manager is listening.
+export async function setProbeTranslation(worker, pageUrl, enabled) {
+  await worker.evaluate(async ({ pageUrl, enabled }) => {
+    const tab = (await chrome.tabs.query({})).find(tab => tab.url === pageUrl)
+    if (tab?.id === undefined)
+      throw new Error("Translation target tab is unavailable")
+    const deadline = Date.now() + 15_000
+    do {
+      const reply = await chrome.tabs.sendMessage(tab.id, { kind: "jiandao-message", type: "askManagerToTogglePageTranslation", data: { enabled } }, enabled ? undefined : { frameId: 0 }).catch(() => undefined)
+      if (reply?.ok)
+        return
+      if (enabled)
+        break
+      await new Promise(resolve => setTimeout(resolve, 50))
+    } while (Date.now() < deadline)
+    throw new Error("Translation manager did not acknowledge the request")
+  }, { pageUrl, enabled }).catch(() => {
+    throw new Error(enabled ? "Translation could not start" : "Performance target did not initialize")
+  })
+}
+
+// Observe the extension's own isolated world in the top frame. Page scripts
+// share the DOM but cannot change the extension's prototypes or bookkeeping.
+export async function observePagePerformance(page, extensionId) {
   const session = await page.context().newCDPSession(page)
   const { frameTree } = await session.send("Page.getFrameTree")
-  const { executionContextId } = await session.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "jiandao-performance-probe" })
+  let executionContextId
+  session.on("Runtime.executionContextCreated", ({ context }) => {
+    if (context.origin === `chrome-extension://${extensionId}` && context.auxData?.type === "isolated" && context.auxData.frameId === frameTree.frame.id)
+      executionContextId = context.id
+  })
+  await session.send("Runtime.enable")
+  const deadline = Date.now() + 15_000
+  while (Date.now() < deadline) {
+    if (executionContextId !== undefined)
+      break
+    await setTimeout(50)
+  }
+  if (executionContextId === undefined)
+    throw new Error("Performance target extension world did not initialize")
   async function evaluate(fn) {
     const { result, exceptionDetails } = await session.send("Runtime.evaluate", {
       expression: `(${fn.toString()})()`,
@@ -76,6 +107,54 @@ export async function observePagePerformance(page) {
   if (![elements, paragraphs, viewportHeight].every(value => Number.isFinite(value) && value >= 0))
     throw new Error("Invalid performance topology")
   await evaluate(() => {
+    // Record identities at extension-side creation and insertion. Class names
+    // are used only to classify those objects, never to establish ownership.
+    const created = new WeakSet()
+    const nodes = new Map()
+    let firstTranslationAt = null
+    const createElement = Document.prototype.createElement
+    Document.prototype.createElement = function (...args) {
+      const node = createElement.apply(this, args)
+      created.add(node)
+      return node
+    }
+    const inDocument = node => node.isConnected && node.getRootNode() === document
+    const record = (node) => {
+      if (created.delete(node)) {
+        if (node.matches(".jiandao-translated-block-content, .jiandao-translated-inline-content"))
+          nodes.set(node, "blocks")
+        else if (node.matches(".jiandao-spinner"))
+          nodes.set(node, "pending")
+        else if (node.matches(".jiandao-translation-error-container"))
+          nodes.set(node, "errors")
+      }
+      // A translation can be appended to a detached wrapper before the
+      // batched wrapper insertion. Record the first connection in either case.
+      if (firstTranslationAt === null) {
+        for (const [element, kind] of nodes) {
+          if (kind === "blocks" && node.contains(element) && inDocument(element)) {
+            firstTranslationAt = Date.now()
+            break
+          }
+        }
+      }
+    }
+    for (const method of ["appendChild", "insertBefore"]) {
+      const insert = Node.prototype[method]
+      Node.prototype[method] = function (node, ...args) {
+        const result = insert.call(this, node, ...args)
+        record(node)
+        return result
+      }
+    }
+    globalThis.perfOwnedNodes = () => {
+      const counts = { blocks: 0, pending: 0, errors: 0 }
+      for (const [node, kind] of nodes) {
+        if (inDocument(node))
+          counts[kind]++
+      }
+      return { ...counts, firstTranslationAt }
+    }
     globalThis.perfLongTasks = { count: 0, durationMs: 0 }
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
@@ -90,16 +169,14 @@ export async function observePagePerformance(page) {
     topology: { elements, paragraphs, viewportHeight },
     async sample() {
       const sample = await evaluate(() => ({
-        blocks: document.querySelectorAll(".jiandao-translated-block-content, .jiandao-translated-inline-content").length,
-        pending: document.querySelectorAll(".jiandao-spinner").length,
-        errors: document.querySelectorAll(".jiandao-translation-error-container").length,
+        ...globalThis.perfOwnedNodes(),
         longTaskCount: globalThis.perfLongTasks.count,
         longTaskDurationMs: globalThis.perfLongTasks.durationMs,
       }))
-      const { blocks, pending, errors, longTaskCount, longTaskDurationMs } = sample
-      if (![blocks, pending, errors, longTaskCount, longTaskDurationMs].every(value => Number.isFinite(value) && value >= 0))
+      const { blocks, pending, errors, firstTranslationAt, longTaskCount, longTaskDurationMs } = sample
+      if (![blocks, pending, errors, longTaskCount, longTaskDurationMs].every(value => Number.isFinite(value) && value >= 0) || (firstTranslationAt !== null && !Number.isSafeInteger(firstTranslationAt)))
         throw new Error("Invalid performance measurement")
-      return { blocks, pending, errors, longTasks: { count: longTaskCount, durationMs: longTaskDurationMs } }
+      return { blocks, pending, errors, firstTranslationAt, longTasks: { count: longTaskCount, durationMs: longTaskDurationMs } }
     },
   }
 }

@@ -17,7 +17,7 @@ function article(description) {
  */
 export const OTHER_REQUEST_PREFIXES = { languageDetection: "You are a language detection assistant", summary: "Summarize" }
 
-function parseCompletion(body) {
+export function parseCompletion(body) {
   try {
     const json = JSON.parse(body)
     if (Array.isArray(json?.messages) && json.messages.length > 0 && json.messages.every(message => typeof message?.role === "string" && typeof message.content === "string"))
@@ -46,7 +46,15 @@ export async function startFakeService({ delayMs = () => 0, statusCode = () => 2
   const requests = []
   let heldAnswers
   const server = http.createServer(async (request, response) => {
-    const url = new URL(request.url, "http://localhost")
+    let url
+    try {
+      url = new URL(request.url, "http://localhost")
+    }
+    catch {
+      response.statusCode = 400
+      response.end("Invalid request target")
+      return
+    }
     if (request.method === "GET" && url.pathname === "/article") {
       response.setHeader("Content-Type", "text/html; charset=utf-8")
       response.end(article(url.searchParams.get("description")))
