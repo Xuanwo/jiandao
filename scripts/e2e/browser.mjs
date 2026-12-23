@@ -4,7 +4,7 @@ import { resolve } from "node:path"
 import process from "node:process"
 import { chromium } from "playwright-core"
 
-export const extensionPath = resolve(process.env.E2E_EXTENSION_PATH || ".output/chrome-mv3")
+export const extensionPath = resolve(".output/chrome-mv3")
 
 /**
  * Starts headless Chromium with the built extension and a new profile.
@@ -12,39 +12,22 @@ export const extensionPath = resolve(process.env.E2E_EXTENSION_PATH || ".output/
  * `userDataDir` reuses a profile, and `extension` loads another build of the
  * extension, so that a test can start an older build and then update it.
  */
-export async function launchBrowser({ userDataDir = "", extension = extensionPath, recordEvents = true } = {}) {
+export async function launchBrowser({ userDataDir = "", extension = extensionPath } = {}) {
   // Without a build, Chromium loads no extension, and the wait for its service worker only times out.
   await access(resolve(extension, "manifest.json")).catch(() => {
     throw new Error(`no built extension in ${extension}; run pnpm build first`)
   })
   // An empty path makes Playwright create a temporary profile and delete it on close.
-  const useInstalledChrome = process.env.E2E_BROWSER === "chrome"
-  const env = { ...process.env, LANGUAGE: "en" }
-  delete env.TRANSLATION_PERF_KEY
   const context = await chromium.launchPersistentContext(userDataDir, {
     // Headless Chromium loads extensions; the headless shell does not.
-    channel: useInstalledChrome ? "chrome" : "chromium",
+    channel: "chromium",
     headless: true,
     // On Linux, Chromium takes the extension UI language from LANGUAGE. The tests find elements by their English names.
-    env,
-    ...(useInstalledChrome
-      ? { ignoreDefaultArgs: ["--disable-extensions"], locale: "en-US", args: ["--enable-unsafe-extension-debugging", "--lang=en-US", "-AppleLanguages=(en)"] }
-      : { args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] }),
+    env: { ...process.env, LANGUAGE: "en" },
+    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
   })
-  if (recordEvents)
-    recordBrowserEvents(context)
+  recordBrowserEvents(context)
   try {
-    if (useInstalledChrome) {
-      // Recent branded Chrome releases require CDP to load unpacked extensions.
-      const session = await context.browser().newBrowserCDPSession()
-      try {
-        const { id } = await session.send("Extensions.loadUnpacked", { path: extension })
-        await context.pages()[0].goto(`chrome-extension://${id}/options.html`)
-      }
-      finally {
-        await session.detach()
-      }
-    }
     const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker")
     return { context, page: context.pages()[0], extensionId: new URL(worker.url()).host }
   }

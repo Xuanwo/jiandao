@@ -18,7 +18,6 @@ import { Pace } from "@/utils/request/pace"
 import { RequestQueue } from "@/utils/request/request-queue"
 import { getRequestErrorMeta } from "@/utils/request/retry-policy"
 import { serviceLimitsKey, ServiceLimitsStore } from "@/utils/request/service-limits"
-import { recordTranslationDiagnostic } from "@/utils/request/translation-diagnostics"
 
 export function parseBatchResult(result: string): string[] {
   return result.trim().split(BATCH_SEPARATOR_LINE_PATTERN).map(t => t.trim())
@@ -53,7 +52,6 @@ async function getOrGenerateWebPageSummary(
 
   const cached = await cacheDb.articleSummaryCache.get(cacheKey)
   if (cached) {
-    recordTranslationDiagnostic("summary-cache-hit")
     return cached.summary
   }
 
@@ -64,7 +62,6 @@ async function getOrGenerateWebPageSummary(
       return cachedAgain.summary
     }
 
-    recordTranslationDiagnostic("summary-start", { characters: webContent.length }, signal)
     const summary = await generateArticleSummary(webTitle, webContent, providerConfig, signal)
     signal.throwIfAborted()
     if (!summary) {
@@ -77,7 +74,6 @@ async function getOrGenerateWebPageSummary(
       createdAt: new Date(),
     })
 
-    recordTranslationDiagnostic("summary-complete", { characters: summary.length }, signal)
     return summary
   }
 
@@ -188,7 +184,6 @@ export function setUpWebPageTranslationQueue() {
     if (hash) {
       const cached = await cacheDb.translationCache.get(hash)
       if (cached) {
-        recordTranslationDiagnostic("cache-hit")
         return cached.translation
       }
     }

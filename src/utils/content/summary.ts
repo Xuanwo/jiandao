@@ -1,7 +1,5 @@
 import type { ProviderConfig } from "@/types/config/provider"
 import { requestText } from "@/utils/providers/request"
-import { getRequestErrorMeta } from "@/utils/request/retry-policy"
-import { recordTranslationDiagnostic } from "@/utils/request/translation-diagnostics"
 import { cleanText } from "./utils"
 
 /**
@@ -31,8 +29,6 @@ ${preparedText}`
     return summary.trim()
   }
   catch (error) {
-    const { statusCode } = getRequestErrorMeta(error)
-    recordTranslationDiagnostic("summary-failure", { status: statusCode ?? 0 }, signal)
     signal?.throwIfAborted()
     throw error
   }
