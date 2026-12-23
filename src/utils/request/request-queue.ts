@@ -25,6 +25,8 @@ export interface QueueOptions {
   timeoutMs: number
   maxRetries: number
   baseRetryDelayMs: number
+  /** Tasks beyond this wait in the queue, where `timeoutMs` does not run yet. Unlimited when omitted. */
+  maxConcurrent?: number
   retryPolicy?: RequestRetryPolicy
   /**
    * Lets the service set the pace: `rate` and `capacity` then come from it,
@@ -97,10 +99,14 @@ export class RequestQueue {
     return this.options.pace?.capacity ?? this.options.capacity
   }
 
+  private get hasFreeSlot(): boolean {
+    return this.executingTasks.size < (this.options.maxConcurrent ?? Infinity)
+  }
+
   private schedule() {
     this.refillTokens()
 
-    while (this.bucketTokens >= 1 && this.waitingQueue.size() > 0) {
+    while (this.hasFreeSlot && this.bucketTokens >= 1 && this.waitingQueue.size() > 0) {
       const now = Date.now()
 
       const task = this.waitingQueue.peek()
@@ -121,7 +127,8 @@ export class RequestQueue {
       this.nextScheduleTimer = null
     }
 
-    if (this.waitingQueue.size() > 0) {
+    // Without a free slot, the next finished task schedules again; a timer would only spin.
+    if (this.hasFreeSlot && this.waitingQueue.size() > 0) {
       const nextTask = this.waitingQueue.peek()
       if (nextTask) {
         const now = Date.now()

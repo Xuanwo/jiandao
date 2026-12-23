@@ -20,7 +20,7 @@ export async function withArticle(test, serviceOptions, action) {
     await browser.page.getByRole("switch", { name: "Use page context" }).click()
     await browser.page.getByRole("switch", { name: "Use page context", checked: true }).waitFor()
     const article = await context.newPage()
-    await article.goto(`${service.origin}/article`)
+    await article.goto(`${service.origin}${serviceOptions.path ?? "/article"}`)
     const requestsBefore = service.completions().length
     active = true
     await pressTranslateShortcut(article)

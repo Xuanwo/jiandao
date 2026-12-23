@@ -9,6 +9,12 @@ export const MIN_REQUEST_RATE = 0.5
 export const MAX_REQUEST_RATE = 256
 /** Requests may burst up to this many seconds' worth at the current rate. */
 export const REQUEST_BURST_SECONDS = 4
+/**
+ * Browsers open at most six HTTP/1.1 connections per host and use HTTP/2 only
+ * over TLS. A seventh request to an http:// service would wait inside fetch
+ * while its deadline runs.
+ */
+export const MAX_CONCURRENT_PLAIN_HTTP_REQUESTS = 6
 
 /** Batch limits a service starts with. A service that loses paragraphs in a batch gets smaller batches. */
 export const DEFAULT_MAX_CHARACTER_PER_BATCH = 1000

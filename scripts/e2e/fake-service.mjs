@@ -10,6 +10,15 @@ function article(description) {
 </body></html>`
 }
 
+/** Small print keeps every paragraph near the viewport; each is long enough to fill a batch alone. */
+function longArticle(paragraphs) {
+  const text = Array.from({ length: paragraphs }, (_, index) => `<p>Paragraph ${index + 1} of the long article. ${"Reading trains your model of the world. ".repeat(15)}</p>`).join("\n")
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>A Long Article</title></head><body style="margin:8px;font:6px/1.2 Georgia,serif">
+<h1>A Long Article</h1>
+${text}
+</body></html>`
+}
+
 /**
  * How the first message starts in the other requests to the service: the
  * language detection prompt (src/utils/prompts/language-detection.ts) and the
@@ -19,7 +28,8 @@ export const OTHER_REQUEST_PREFIXES = { languageDetection: "You are a language d
 
 /**
  * A local stand-in for an OpenAI-compatible service, plus an English article
- * to translate at `/article` (`?description=` adds a meta description).
+ * to translate at `/article` (`?description=` adds a meta description) and a
+ * longer one at `/long-article?paragraphs=`.
  * `POST /v1/chat/completions` splits the last user message at the standalone
  * `%%` lines and answers each part with "【译】" and the first 24 characters
  * of the part's last line, keeping the batch separators Jiandao uses, so a
@@ -38,6 +48,11 @@ export async function startFakeService({ delayMs = () => 0, statusCode = () => 2
     if (request.method === "GET" && url.pathname === "/article") {
       response.setHeader("Content-Type", "text/html; charset=utf-8")
       response.end(article(url.searchParams.get("description")))
+      return
+    }
+    if (request.method === "GET" && url.pathname === "/long-article") {
+      response.setHeader("Content-Type", "text/html; charset=utf-8")
+      response.end(longArticle(Number(url.searchParams.get("paragraphs"))))
       return
     }
     let body = ""

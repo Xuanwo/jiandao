@@ -3,7 +3,7 @@ import type { ProviderConfig } from "@/types/config/provider"
 import type { WebPagePromptContext } from "@/types/content"
 import type { PromptResolver } from "@/utils/host/translate/api/ai"
 import { BATCH_SEPARATOR, BATCH_SEPARATOR_LINE_PATTERN } from "@/utils/constants/prompt"
-import { DEFAULT_MAX_CHARACTER_PER_BATCH, DEFAULT_MAX_ITEMS_PER_BATCH, INITIAL_REQUEST_RATE, MAX_REQUEST_RATE, MIN_REQUEST_RATE, REQUEST_BURST_SECONDS } from "@/utils/constants/translate"
+import { DEFAULT_MAX_CHARACTER_PER_BATCH, DEFAULT_MAX_ITEMS_PER_BATCH, INITIAL_REQUEST_RATE, MAX_CONCURRENT_PLAIN_HTTP_REQUESTS, MAX_REQUEST_RATE, MIN_REQUEST_RATE, REQUEST_BURST_SECONDS } from "@/utils/constants/translate"
 import { generateArticleSummary } from "@/utils/content/summary"
 import { cleanText } from "@/utils/content/utils"
 import { cacheDb } from "@/utils/db/cache-db"
@@ -13,6 +13,7 @@ import { normalizePromptContextValue } from "@/utils/host/translate/translate-te
 import { logger } from "@/utils/logger"
 import { onMessage } from "@/utils/message"
 import { getTranslatePrompt } from "@/utils/prompts/translate"
+import { resolveBaseURL } from "@/utils/providers/request"
 import { BatchQueue } from "@/utils/request/batch-queue"
 import { Pace } from "@/utils/request/pace"
 import { RequestQueue } from "@/utils/request/request-queue"
@@ -123,6 +124,7 @@ function createTranslationQueues<TContext>(promptResolver: PromptResolver<TConte
         timeoutMs: 60_000,
         maxRetries: 2,
         baseRetryDelayMs: 1_000,
+        maxConcurrent: /^http:/i.test(resolveBaseURL(providerConfig) ?? "") ? MAX_CONCURRENT_PLAIN_HTTP_REQUESTS : undefined,
         pace,
       })
       requestQueues.set(key, queue)

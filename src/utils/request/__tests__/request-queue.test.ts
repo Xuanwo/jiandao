@@ -298,6 +298,29 @@ describe("requestQueue – timeout handling", () => {
     expect(calls).toBe(1)
   })
 
+  it("starts the deadline of a task only when it gets a free slot", async () => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, maxConcurrent: 2, timeoutMs: 2000 })
+
+    // Three rounds of 1500 ms: the last two rounds would expire if their deadlines ran while waiting.
+    const all = Promise.all([1, 2, 3, 4, 5, 6].map(id => q.enqueue(makeThunk(id, 1500), Date.now(), `slot-${id}`)))
+    await vi.advanceTimersByTimeAsync(4500)
+
+    await expect(all).resolves.toEqual([1, 2, 3, 4, 5, 6])
+  })
+
+  it("gives the slot of an expired task to the next one", async () => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, maxConcurrent: 1, timeoutMs: 2000 })
+
+    const expired = expect(q.enqueue(() => new Promise(() => {}), Date.now(), "stalled")).rejects.toThrow("timed out")
+    const next = q.enqueue(makeThunk("next"), Date.now(), "next")
+    await vi.advanceTimersByTimeAsync(2001)
+
+    await expired
+    await expect(next).resolves.toBe("next")
+  })
+
   it("slows the session after a local deadline without remembering a throttled ceiling", async () => {
     vi.useFakeTimers()
     const stored: PaceState[] = []
