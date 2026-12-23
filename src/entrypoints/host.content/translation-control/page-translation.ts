@@ -12,6 +12,7 @@ import { validateTranslationConfigAndToast } from "@/utils/host/translate/transl
 import { translateTextForPageTitle } from "@/utils/host/translate/translate-variants"
 import { resetTranslationProgress } from "@/utils/host/translate/ui/translation-progress"
 import { getOrCreateWebPageContext } from "@/utils/host/translate/webpage-context"
+import { resetWebPageSummaryWait } from "@/utils/host/translate/webpage-summary"
 import { logger } from "@/utils/logger"
 import { sendMessage } from "@/utils/message"
 
@@ -122,6 +123,7 @@ export class PageTranslationManager implements IPageTranslationManager {
       if (generation !== this.startGeneration)
         return
       resetTranslationProgress()
+      resetWebPageSummaryWait()
       await this.primeDocumentTitleContext(
         config.translate.enableAIContentAware,
       )

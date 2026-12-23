@@ -16,6 +16,7 @@ import { getTranslatePrompt } from "@/utils/prompts/translate"
 import { BatchQueue } from "@/utils/request/batch-queue"
 import { Pace } from "@/utils/request/pace"
 import { RequestQueue } from "@/utils/request/request-queue"
+import { getRequestErrorMeta } from "@/utils/request/retry-policy"
 import { serviceLimitsKey, ServiceLimitsStore } from "@/utils/request/service-limits"
 
 export function parseBatchResult(result: string): string[] {
@@ -25,12 +26,13 @@ export function parseBatchResult(result: string): string[] {
 export async function executeBatchTranslation<TContext>(
   dataList: TranslateBatchData<TContext>[],
   promptResolver: PromptResolver<TContext>,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const { langConfig, providerConfig, context } = dataList[0]
   const texts = dataList.map(d => d.text)
 
   const batchText = texts.join(`\n\n${BATCH_SEPARATOR}\n\n`)
-  const result = await executeTranslate(batchText, langConfig, providerConfig, promptResolver, { isBatch: true, context })
+  const result = await executeTranslate(batchText, langConfig, providerConfig, promptResolver, { isBatch: true, context, signal })
   return parseBatchResult(result)
 }
 
@@ -50,17 +52,18 @@ async function getOrGenerateWebPageSummary(
 
   const cached = await cacheDb.articleSummaryCache.get(cacheKey)
   if (cached) {
-    logger.info("Using cached summary")
     return cached.summary
   }
 
-  const thunk = async () => {
+  const thunk = async (signal: AbortSignal) => {
     const cachedAgain = await cacheDb.articleSummaryCache.get(cacheKey)
+    signal.throwIfAborted()
     if (cachedAgain) {
       return cachedAgain.summary
     }
 
-    const summary = await generateArticleSummary(webTitle, webContent, providerConfig)
+    const summary = await generateArticleSummary(webTitle, webContent, providerConfig, signal)
+    signal.throwIfAborted()
     if (!summary) {
       return ""
     }
@@ -71,16 +74,17 @@ async function getOrGenerateWebPageSummary(
       createdAt: new Date(),
     })
 
-    logger.info("Generated and cached new summary")
     return summary
   }
 
   try {
-    const summary = await requestQueue.enqueue(thunk, Date.now(), cacheKey)
+    // An optional summary failure still informs the shared pace, but must not retry or drain translations.
+    const summary = await requestQueue.enqueue(thunk, Date.now(), cacheKey, { decide: () => ({ action: "fail" }) })
     return summary || null
   }
   catch (error) {
-    logger.warn("Failed to get/generate summary:", error)
+    const { kind, statusCode } = getRequestErrorMeta(error)
+    logger.warn("Failed to get/generate summary", { kind, statusCode })
     return null
   }
 }
@@ -115,7 +119,8 @@ function createTranslationQueues<TContext>(promptResolver: PromptResolver<TConte
       queue = new RequestQueue({
         rate: pace.rate,
         capacity: pace.capacity,
-        timeoutMs: 20_000,
+        // Allow slow non-streaming responses while bounding a stalled request.
+        timeoutMs: 60_000,
         maxRetries: 2,
         baseRetryDelayMs: 1_000,
         pace,
@@ -145,25 +150,23 @@ function createTranslationQueues<TContext>(promptResolver: PromptResolver<TConte
       const hash = await sha256Hex(...dataList.map(d => d.hash))
       const earliestScheduleAt = Math.min(...dataList.map(d => d.scheduleAt))
 
-      const batchThunk = async (): Promise<string[]> => {
-        return await executeBatchTranslation(dataList, promptResolver)
+      const batchThunk = async (signal: AbortSignal): Promise<string[]> => {
+        return await executeBatchTranslation(dataList, promptResolver, signal)
       }
 
       return requestQueueFor(dataList[0].providerConfig).enqueue(batchThunk, earliestScheduleAt, hash)
     },
     executeIndividual: async (data) => {
       const { text, langConfig, providerConfig, hash, scheduleAt, context } = data
-      const thunk = async () => {
-        return executeTranslate(text, langConfig, providerConfig, promptResolver, { context })
+      const thunk = async (signal: AbortSignal) => {
+        return executeTranslate(text, langConfig, providerConfig, promptResolver, { context, signal })
       }
       return requestQueueFor(providerConfig).enqueue(thunk, scheduleAt, hash)
     },
     onError: (error, context) => {
       const errorType = context.isFallback ? "Individual request" : "Batch request"
-      logger.error(
-        `${errorType} failed (batchKey: ${context.batchKey}, retry: ${context.retryCount}):`,
-        error.message,
-      )
+      const { kind, statusCode } = getRequestErrorMeta(error)
+      logger.error(`${errorType} failed`, { retry: context.retryCount, kind, statusCode })
     },
   })
 
