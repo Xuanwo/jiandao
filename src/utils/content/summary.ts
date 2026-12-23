@@ -34,6 +34,6 @@ ${preparedText}`
     const { statusCode } = getRequestErrorMeta(error)
     recordTranslationDiagnostic("summary-failure", { status: statusCode ?? 0 }, signal)
     signal?.throwIfAborted()
-    return null
+    throw error
   }
 }

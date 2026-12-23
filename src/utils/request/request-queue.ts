@@ -18,7 +18,7 @@ export interface RequestTask {
   drained: boolean
 }
 
-type QueuedRequestTask = RequestTask & { hash: string, diagnosticId: number }
+type QueuedRequestTask = RequestTask & { hash: string, diagnosticId: number, retryPolicy?: RequestRetryPolicy }
 
 let nextDiagnosticId = 0
 
@@ -55,7 +55,7 @@ export class RequestQueue {
     this.waitingQueue = new BinaryHeapPQ<QueuedRequestTask>()
   }
 
-  enqueue<T>(thunk: (signal: AbortSignal) => Promise<T>, scheduleAt: number, hash: string): Promise<T> {
+  enqueue<T>(thunk: (signal: AbortSignal) => Promise<T>, scheduleAt: number, hash: string, retryPolicy?: RequestRetryPolicy): Promise<T> {
     const duplicateTask = this.duplicateTask(hash)
     if (duplicateTask) {
       // console.info(`🔄 Found duplicate task for hash: ${hash}, returning existing promise`)
@@ -81,6 +81,7 @@ export class RequestQueue {
       createdAt: Date.now(),
       retryCount: 0,
       drained: false,
+      retryPolicy,
     }
 
     this.waitingTasks.set(hash, task)
@@ -209,7 +210,7 @@ export class RequestQueue {
         timeout: Number(meta.kind === "timeout"),
         network: Number(meta.kind === "network"),
       }, controller.signal)
-      const decision = this.retryPolicy.decide(error, {
+      const decision = (task.retryPolicy ?? this.retryPolicy).decide(error, {
         retryCount: task.retryCount,
         maxRetries: this.options.maxRetries,
         baseRetryDelayMs: this.options.baseRetryDelayMs,

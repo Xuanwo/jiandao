@@ -836,6 +836,33 @@ describe("requestQueue – paced by the service", () => {
     expect(pace.snapshot()).toEqual({ rate: 2, ceiling: 4 })
   })
 
+  it("reports an optional throttled task without retrying or draining translations", async () => {
+    vi.useFakeTimers()
+    const pace = new Pace(limits, { rate: 8, ceiling: null })
+    const q = new RequestQueue({ ...baseConfig, rate: pace.rate, capacity: pace.capacity, pace, maxRetries: 2 })
+    const inFlight = createDeferred<string>()
+    let summaryCalls = 0
+    let translationSignal: AbortSignal | undefined
+    const body = q.enqueue((signal) => {
+      translationSignal = signal
+      return inFlight.promise
+    }, Date.now(), "body")
+    const waiting = q.enqueue(async () => "waiting", Date.now() + 100, "waiting")
+    const summary = q.enqueue(async () => {
+      summaryCalls++
+      throw rateLimitError()
+    }, Date.now(), "summary", { decide: () => ({ action: "fail" }) })
+    await expect(summary).rejects.toThrow("429")
+    expect(pace.snapshot()).toEqual({ rate: 4, ceiling: 8 })
+    expect(translationSignal?.aborted).toBe(false)
+    inFlight.resolve("translated")
+    await expect(body).resolves.toBe("translated")
+    await vi.advanceTimersByTimeAsync(100)
+    await expect(waiting).resolves.toBe("waiting")
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(summaryCalls).toBe(1)
+  })
+
   it("reports each success to the pace", async () => {
     const pace = new Pace(limits, { rate: 4, ceiling: null })
     const q = queueWith(pace)
