@@ -186,7 +186,7 @@ export class RequestQueue {
         return
       }
 
-      this.recordFailure(getRequestErrorMeta(error))
+      this.recordFailure(getRequestErrorMeta(error), controller.signal.aborted)
 
       const now = Date.now()
       const decision = (task.retryPolicy ?? this.retryPolicy).decide(error, {
@@ -272,13 +272,16 @@ export class RequestQueue {
     this.options.pace?.recordSuccess()
   }
 
-  private recordFailure({ kind, statusCode }: RequestErrorMeta) {
+  private recordFailure({ kind, statusCode }: RequestErrorMeta, localDeadline: boolean) {
     const pace = this.options.pace
     if (!pace)
       return
-    if (kind === "rate-limit" || kind === "timeout" || statusCode === 429) {
+    if (localDeadline || kind === "rate-limit" || kind === "timeout" || statusCode === 429) {
       this.refillTokens()
-      pace.recordThrottle()
+      if (localDeadline)
+        pace.recordLocalDeadline()
+      else
+        pace.recordThrottle()
       this.bucketTokens = Math.min(this.bucketTokens, this.capacity)
     }
   }

@@ -1,3 +1,4 @@
+import type { PaceState } from "../pace"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Pace } from "../pace"
 import { RequestQueue } from "../request-queue"
@@ -295,6 +296,39 @@ describe("requestQueue – timeout handling", () => {
     expect(signal?.aborted).toBe(true)
     await vi.advanceTimersByTimeAsync(10_000)
     expect(calls).toBe(1)
+  })
+
+  it("slows the session after a local deadline without remembering a throttled ceiling", async () => {
+    vi.useFakeTimers()
+    const stored: PaceState[] = []
+    const pace = new Pace(
+      { minRate: 0.5, maxRate: 256, burstSeconds: 4 },
+      { rate: 256, ceiling: null },
+      state => stored.push(state),
+    )
+    const q = new RequestQueue({
+      ...baseConfig,
+      rate: pace.rate,
+      capacity: pace.capacity,
+      pace,
+      maxRetries: 0,
+      timeoutMs: 2000,
+    })
+
+    const expired = q.enqueue(() => new Promise(() => {}), Date.now(), "expired")
+    const rejection = expect(expired).rejects.toThrow("timed out after 2000ms")
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejection
+
+    expect(pace.rate).toBe(128)
+    expect(pace.snapshot()).toEqual({ rate: 256, ceiling: null })
+    expect(stored).toEqual([])
+
+    const recovered = q.enqueue(() => Promise.resolve("recovered"), Date.now(), "recovered")
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(recovered).resolves.toBe("recovered")
+
+    expect(pace.rate).toBe(256)
   })
 
   it("resolves task when it completes before timeout", async () => {
