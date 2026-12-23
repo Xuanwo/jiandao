@@ -30,7 +30,7 @@ export const OTHER_REQUEST_PREFIXES = { languageDetection: "You are a language d
  * `holdAnswers()` keeps the answers back until the function it returns is
  * called, like a slow service.
  */
-export async function startFakeService() {
+export async function startFakeService({ delayMs = () => 0, statusCode = () => 200 } = {}) {
   const requests = []
   let heldAnswers
   const server = http.createServer(async (request, response) => {
@@ -43,10 +43,34 @@ export async function startFakeService() {
     let body = ""
     for await (const chunk of request)
       body += chunk
-    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization, body })
+    const recorded = { method: request.method, url: request.url, authorization: request.headers.authorization, body, startedAt: Date.now() }
+    requests.push(recorded)
+    response.once("close", () => {
+      recorded.closedAt = Date.now()
+      recorded.aborted = !response.writableFinished
+    })
     await heldAnswers
     if (request.method === "POST" && request.url === "/v1/chat/completions") {
       const json = JSON.parse(body)
+      const delay = delayMs(json)
+      if (delay > 0) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delay)
+          response.once("close", () => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }
+      if (response.destroyed)
+        return
+      const status = statusCode(json)
+      if (status !== 200) {
+        response.statusCode = status
+        response.setHeader("Content-Type", "application/json")
+        response.end(JSON.stringify({ error: { message: "Service rejected request" } }))
+        return
+      }
       if (json.model === "rejected-model") {
         response.statusCode = 400
         response.setHeader("Content-Type", "application/json")

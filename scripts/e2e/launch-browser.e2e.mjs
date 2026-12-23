@@ -44,7 +44,7 @@ catch (error) {
   // Like node --test, keep running until the open handles close.
   console.error(String(error))
   process.exitCode = 1
-}`], { cwd: folder })
+}`], { cwd: folder, env: { ...process.env, E2E_EXTENSION_PATH: "" } })
   let stderr = ""
   child.stderr.on("data", (chunk) => {
     stderr += chunk
@@ -67,5 +67,8 @@ it("user runs the E2E tests with a broken build: Given an extension whose servic
   const { code, stderr } = await launchIn({ "manifest.json": JSON.stringify(manifest) })
 
   assert.notEqual(code, 0)
-  assert.match(stderr, /waiting for event "serviceworker"/)
+  const expectedError = process.env.E2E_BROWSER === "chrome"
+    ? /Protocol error \(Extensions\.loadUnpacked\): (?:Could not load background script|バックグラウンド スクリプト「」を読み込めませんでした。)|waiting for event "serviceworker"/
+    : /waiting for event "serviceworker"/
+  assert.match(stderr, expectedError)
 })
