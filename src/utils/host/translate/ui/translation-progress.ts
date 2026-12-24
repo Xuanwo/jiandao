@@ -6,6 +6,7 @@ const REPORT_DELAY_MS = 150
 
 let progress: TranslationProgress = EMPTY_TRANSLATION_PROGRESS
 let reportTimer: ReturnType<typeof setTimeout> | null = null
+let run = 0
 
 function report() {
   // The background may be asleep or the extension reloading; progress is
@@ -36,7 +37,13 @@ export function trackTranslationFinished(succeeded: boolean) {
   scheduleReport()
 }
 
+/** Changes with every reset, so that a paragraph from before it is not counted after it. */
+export function translationProgressRun(): number {
+  return run
+}
+
 export function resetTranslationProgress() {
+  run++
   progress = EMPTY_TRANSLATION_PROGRESS
   if (reportTimer) {
     clearTimeout(reportTimer)
