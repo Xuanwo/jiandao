@@ -5,6 +5,7 @@ import { TranslationError } from "@/components/translation/error"
 import { createReactShadowHost } from "@/utils/react-shadow-host/create-shadow-host"
 import { TRANSLATION_ERROR_CONTAINER_CLASS } from "../../../constants/dom-labels"
 import { getContainingShadowRoot, getOwnerDocument } from "../../dom/node"
+import { currentPageRequests } from "../page-requests"
 import { translateTextForPage } from "../translate-variants"
 import { ensurePresetStyles } from "./style-injector"
 import { trackTranslationFinished, trackTranslationStarted } from "./translation-progress"
@@ -87,12 +88,16 @@ export async function getTranslatedTextAndRemoveSpinner(
 ): Promise<string | undefined> {
   let translatedText: string | undefined
   let succeeded = false
+  const requests = currentPageRequests()
 
   try {
     translatedText = await translateTextForPage(textContent)
     succeeded = true
   }
   catch (error) {
+    if (requests.aborted)
+      return undefined
+
     const errorComponent = React.createElement(TranslationError, {
       nodes,
       error: error instanceof Error ? error : new Error(String(error)),
@@ -115,7 +120,9 @@ export async function getTranslatedTextAndRemoveSpinner(
   }
   finally {
     spinner.remove()
-    trackTranslationFinished(succeeded)
+    // Stopping reset the progress; a canceled paragraph must not count towards the next run.
+    if (!requests.aborted)
+      trackTranslationFinished(succeeded)
   }
 
   return translatedText

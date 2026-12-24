@@ -1,3 +1,4 @@
+import type { ConnectionSlots } from "./connection-slots"
 import type { Pace } from "./pace"
 import type { RequestErrorMeta, RequestRetryPolicy } from "./retry-policy"
 import { getRandomUUID } from "@/utils/crypto-polyfill"
@@ -17,7 +18,24 @@ export interface RequestTask {
   drained: boolean
 }
 
-type QueuedRequestTask = RequestTask & { hash: string, retryPolicy?: RequestRetryPolicy }
+export interface EnqueueOptions {
+  retryPolicy?: RequestRetryPolicy
+  /**
+   * One entry per caller that waits for the result. The task is abandoned once
+   * all of them are aborted; an undefined entry never is.
+   */
+  signals?: (AbortSignal | undefined)[]
+}
+
+type QueuedRequestTask = RequestTask & { hash: string, retryPolicy?: RequestRetryPolicy, signals: (AbortSignal | undefined)[] }
+
+function isAbandoned(signals: (AbortSignal | undefined)[]): boolean {
+  return signals.every(signal => signal?.aborted)
+}
+
+function abandonedError(): Error {
+  return new DOMException("The page no longer needs this request", "AbortError")
+}
 
 export interface QueueOptions {
   rate: number // tokens/sec
@@ -25,8 +43,10 @@ export interface QueueOptions {
   timeoutMs: number
   maxRetries: number
   baseRetryDelayMs: number
-  /** Tasks beyond this wait in the queue, where `timeoutMs` does not run yet. Unlimited when omitted. */
-  maxConcurrent?: number
+  /** Tasks without a slot wait in the queue, where `timeoutMs` does not run yet. Unlimited when omitted. */
+  slots?: ConnectionSlots
+  /** After this many timeouts in a row, waiting tasks fail too instead of each waiting for its own. */
+  stalledAfter?: number
   retryPolicy?: RequestRetryPolicy
   /**
    * Lets the service set the pace: `rate` and `capacity` then come from it,
@@ -41,6 +61,8 @@ export class RequestQueue {
   private executingTasks = new Map<string, QueuedRequestTask>()
   private nextScheduleTimer: NodeJS.Timeout | null = null
   private retryPolicy: RequestRetryPolicy
+  private timeoutsInARow = 0
+  private readonly resume = () => this.schedule()
 
   // token bucket
   private bucketTokens: number
@@ -54,9 +76,13 @@ export class RequestQueue {
     this.waitingQueue = new BinaryHeapPQ<QueuedRequestTask>()
   }
 
-  enqueue<T>(thunk: (signal: AbortSignal) => Promise<T>, scheduleAt: number, hash: string, retryPolicy?: RequestRetryPolicy): Promise<T> {
+  enqueue<T>(thunk: (signal: AbortSignal) => Promise<T>, scheduleAt: number, hash: string, { retryPolicy, signals = [undefined] }: EnqueueOptions = {}): Promise<T> {
+    if (isAbandoned(signals))
+      return Promise.reject(abandonedError())
+
     const duplicateTask = this.duplicateTask(hash)
     if (duplicateTask) {
+      duplicateTask.signals.push(...signals)
       // console.info(`🔄 Found duplicate task for hash: ${hash}, returning existing promise`)
       return duplicateTask.promise
     }
@@ -80,6 +106,7 @@ export class RequestQueue {
       retryCount: 0,
       drained: false,
       retryPolicy,
+      signals: [...signals],
     }
 
     this.waitingTasks.set(hash, task)
@@ -99,18 +126,31 @@ export class RequestQueue {
     return this.options.pace?.capacity ?? this.options.capacity
   }
 
-  private get hasFreeSlot(): boolean {
-    return this.executingTasks.size < (this.options.maxConcurrent ?? Infinity)
+  /** Cancels every task that no caller waits for any more. */
+  discardAbandoned() {
+    const abandoned = this.takeWaiting(task => isAbandoned(task.signals))
+    for (const task of this.executingTasks.values()) {
+      if (isAbandoned(task.signals)) {
+        this.executingTasks.delete(task.hash)
+        abandoned.push(task)
+      }
+    }
+    for (const task of abandoned)
+      this.rejectDrainedTask(task, abandonedError())
   }
 
   private schedule() {
     this.refillTokens()
 
-    while (this.hasFreeSlot && this.bucketTokens >= 1 && this.waitingQueue.size() > 0) {
+    let blocked = false
+    while (this.bucketTokens >= 1 && this.waitingQueue.size() > 0) {
       const now = Date.now()
 
       const task = this.waitingQueue.peek()
       if (task && task.scheduleAt <= now) {
+        blocked = this.options.slots?.acquire(this.resume) === false
+        if (blocked)
+          break
         this.waitingQueue.pop()
         this.waitingTasks.delete(task.hash)
         this.executingTasks.set(task.hash, task)
@@ -127,8 +167,8 @@ export class RequestQueue {
       this.nextScheduleTimer = null
     }
 
-    // Without a free slot, the next finished task schedules again; a timer would only spin.
-    if (this.hasFreeSlot && this.waitingQueue.size() > 0) {
+    // Without a free slot, `resume` schedules again; a timer would only spin.
+    if (!blocked && this.waitingQueue.size() > 0) {
       const nextTask = this.waitingQueue.peek()
       if (nextTask) {
         const now = Date.now()
@@ -193,7 +233,9 @@ export class RequestQueue {
         return
       }
 
-      this.recordFailure(getRequestErrorMeta(error), controller.signal.aborted)
+      const timedOut = controller.signal.aborted
+      this.timeoutsInARow = timedOut ? this.timeoutsInARow + 1 : 0
+      this.recordFailure(getRequestErrorMeta(error), timedOut)
 
       const now = Date.now()
       const decision = (task.retryPolicy ?? this.retryPolicy).decide(error, {
@@ -224,6 +266,10 @@ export class RequestQueue {
         }
         else {
           task.reject(error)
+          if (this.timeoutsInARow >= (this.options.stalledAfter ?? Infinity)) {
+            for (const waiting of this.takeWaiting(() => true))
+              this.rejectDrainedTask(waiting, error)
+          }
         }
       }
     }
@@ -237,8 +283,20 @@ export class RequestQueue {
       if (this.executingTasks.get(task.hash) === task) {
         this.executingTasks.delete(task.hash)
       }
+      this.options.slots?.release()
       this.schedule()
     }
+  }
+
+  /** Removes the matching tasks from the waiting queue and returns them. */
+  private takeWaiting(matches: (task: QueuedRequestTask) => boolean): QueuedRequestTask[] {
+    const taken = [...this.waitingTasks.values()].filter(matches)
+    for (const task of taken)
+      this.waitingTasks.delete(task.hash)
+    this.waitingQueue.clear()
+    for (const task of this.waitingTasks.values())
+      this.waitingQueue.push(task, task.scheduleAt)
+    return taken
   }
 
   private duplicateTask(hash: string) {
@@ -250,10 +308,8 @@ export class RequestQueue {
   }
 
   private failCurrentBacklog(error: unknown) {
-    const backlog = [...this.waitingTasks.values(), ...this.executingTasks.values()]
     // Abort listeners can enqueue synchronously. Detach the old backlog first.
-    this.waitingTasks.clear()
-    this.waitingQueue.clear()
+    const backlog = [...this.takeWaiting(() => true), ...this.executingTasks.values()]
     this.executingTasks.clear()
     if (this.nextScheduleTimer) {
       clearTimeout(this.nextScheduleTimer)
@@ -276,6 +332,7 @@ export class RequestQueue {
   }
 
   private recordSuccess() {
+    this.timeoutsInARow = 0
     this.options.pace?.recordSuccess()
   }
 

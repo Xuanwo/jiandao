@@ -1,5 +1,6 @@
 import type { PaceState } from "../pace"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { ConnectionSlots } from "../connection-slots"
 import { Pace } from "../pace"
 import { RequestQueue } from "../request-queue"
 
@@ -300,25 +301,110 @@ describe("requestQueue – timeout handling", () => {
 
   it("starts the deadline of a task only when it gets a free slot", async () => {
     vi.useFakeTimers()
-    const q = new RequestQueue({ ...baseConfig, capacity: 10, maxConcurrent: 2, timeoutMs: 2000 })
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2), timeoutMs: 2000 })
+    const startedAt: number[] = []
+    const start = Date.now()
 
     // Three rounds of 1500 ms: the last two rounds would expire if their deadlines ran while waiting.
-    const all = Promise.all([1, 2, 3, 4, 5, 6].map(id => q.enqueue(makeThunk(id, 1500), Date.now(), `slot-${id}`)))
+    const all = Promise.all([1, 2, 3, 4, 5, 6].map(id => q.enqueue(() => {
+      startedAt.push(Date.now() - start)
+      return makeThunk(id, 1500)()
+    }, start, `slot-${id}`)))
     await vi.advanceTimersByTimeAsync(4500)
 
     await expect(all).resolves.toEqual([1, 2, 3, 4, 5, 6])
+    expect(startedAt).toEqual([0, 0, 1500, 1500, 3000, 3000])
   })
 
   it("gives the slot of an expired task to the next one", async () => {
     vi.useFakeTimers()
-    const q = new RequestQueue({ ...baseConfig, capacity: 10, maxConcurrent: 1, timeoutMs: 2000 })
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(1), timeoutMs: 2000 })
+    let nextStarted = false
 
     const expired = expect(q.enqueue(() => new Promise(() => {}), Date.now(), "stalled")).rejects.toThrow("timed out")
-    const next = q.enqueue(makeThunk("next"), Date.now(), "next")
-    await vi.advanceTimersByTimeAsync(2001)
+    const next = q.enqueue(() => {
+      nextStarted = true
+      return Promise.resolve("next")
+    }, Date.now(), "next")
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(nextStarted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
 
     await expired
     await expect(next).resolves.toBe("next")
+  })
+
+  it("shares the slots of a host between queues in turn", async () => {
+    vi.useFakeTimers()
+    const slots = new ConnectionSlots(1)
+    const options = { ...baseConfig, capacity: 10, slots }
+    const first = new RequestQueue(options)
+    const second = new RequestQueue(options)
+    const order: string[] = []
+    const run = (q: RequestQueue, name: string) => q.enqueue(() => {
+      order.push(name)
+      return makeThunk(name, 100)()
+    }, Date.now(), name)
+
+    const all = Promise.all([run(first, "a1"), run(first, "a2"), run(first, "a3"), run(second, "b1"), run(second, "b2")])
+    await vi.advanceTimersByTimeAsync(250)
+    expect(order).toEqual(["a1", "a2", "b1"])
+    await vi.advanceTimersByTimeAsync(250)
+    await all
+    expect(order).toEqual(["a1", "a2", "b1", "a3", "b2"])
+  })
+
+  it("fails the waiting tasks after a full round of timeouts, and an answer in between prevents it", async () => {
+    vi.useFakeTimers()
+    const options = { ...baseConfig, capacity: 10, timeoutMs: 1000, stalledAfter: 2 }
+    const hang = () => new Promise(() => {})
+
+    const stalled = new RequestQueue({ ...options, slots: new ConnectionSlots(1) })
+    const results = Promise.allSettled([1, 2, 3, 4, 5].map(id => stalled.enqueue(hang, Date.now(), `s${id}`)))
+    let settled = false
+    void results.then(() => settled = true)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(settled).toBe(true)
+    expect((await results).every(result => result.status === "rejected")).toBe(true)
+
+    const answering = new RequestQueue({ ...options, slots: new ConnectionSlots(1) })
+    const tasks = [hang, makeThunk("answer"), hang, makeThunk("last")]
+    const mixed = Promise.allSettled(tasks.map((thunk, id) => answering.enqueue<unknown>(thunk, Date.now(), `m${id}`)))
+    await vi.advanceTimersByTimeAsync(2010)
+    expect((await mixed).map(result => result.status)).toEqual(["rejected", "fulfilled", "rejected", "fulfilled"])
+  })
+
+  it("discards a task only when every page that asked for it is gone", async () => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2) })
+    const closed = new AbortController()
+    const open = new AbortController()
+    const started: string[] = []
+    const aborted: string[] = []
+    const ask = (name: string, page: AbortController) => q.enqueue((signal) => {
+      started.push(name)
+      signal.addEventListener("abort", () => aborted.push(name))
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 100, name)
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        })
+      })
+    }, Date.now(), name, { signals: [page.signal] })
+
+    const results = Promise.allSettled([ask("running", closed), ask("shared", closed), ask("shared", open), ask("waiting", closed), ask("other page", open)])
+    closed.abort()
+    q.discardAbandoned()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(aborted).toEqual(["running"])
+    expect(started).toEqual(["running", "shared", "other page"])
+    await vi.advanceTimersByTimeAsync(100)
+    expect((await results).map(result => result.status)).toEqual(["rejected", "fulfilled", "fulfilled", "rejected", "fulfilled"])
+    await expect(ask("late", closed)).rejects.toThrow("no longer needs")
   })
 
   it("slows the session after a local deadline without remembering a throttled ceiling", async () => {
@@ -908,7 +994,7 @@ describe("requestQueue – paced by the service", () => {
     const summary = q.enqueue(async () => {
       summaryCalls++
       throw rateLimitError()
-    }, Date.now(), "summary", { decide: () => ({ action: "fail" }) })
+    }, Date.now(), "summary", { retryPolicy: { decide: () => ({ action: "fail" }) } })
     await expect(summary).rejects.toThrow("429")
     expect(pace.snapshot()).toEqual({ rate: 4, ceiling: 8 })
     expect(translationSignal?.aborted).toBe(false)

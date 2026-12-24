@@ -1,6 +1,7 @@
 import type { Config } from "@/types/config/config"
 import { resolveProviderConfig } from "@/utils/constants/feature-providers"
 import { getLocalConfig } from "../../config/storage"
+import { currentPageRequests } from "./page-requests"
 import { prepareTranslationText } from "./text-preparation"
 import { translateTextCore } from "./translate-text"
 import { getOrCreateWebPageContext } from "./webpage-context"
@@ -42,6 +43,7 @@ async function translateTextUsingPageConfig(
   options: {
     extraHashTags?: string[]
     webPageContext?: { webTitle?: string | null, webDescription?: string | null, webContent?: string | null, webSummary?: string | null }
+    signal?: AbortSignal
   } = {},
 ): Promise<string> {
   const preparedText = prepareTranslationText(text)
@@ -55,8 +57,7 @@ async function translateTextUsingPageConfig(
     text: preparedText,
     langConfig: config.language,
     providerConfig,
-    extraHashTags: options.extraHashTags,
-    webPageContext: options.webPageContext,
+    ...options,
   })
 }
 
@@ -65,12 +66,14 @@ async function translateTextUsingPageConfig(
  * Includes skip-language logic (page translation only).
  */
 export async function translateTextForPage(text: string): Promise<string> {
+  const signal = currentPageRequests()
   const config = await getConfigOrThrow()
   const providerConfig = resolveProviderConfig(config, "translate")
   const webPageContext = await getWebPagePromptContext(providerConfig, config.translate.enableAIContentAware, true)
 
   return translateTextUsingPageConfig(config, text, {
     webPageContext,
+    signal,
   })
 }
 
@@ -79,6 +82,7 @@ export async function translateTextForPage(text: string): Promise<string> {
  * current source title as the webpage title context.
  */
 export async function translateTextForPageTitle(text: string): Promise<string> {
+  const signal = currentPageRequests()
   const config = await getConfigOrThrow()
   const providerConfig = resolveProviderConfig(config, "translate")
   const webPageContext = config.translate.enableAIContentAware
@@ -86,6 +90,7 @@ export async function translateTextForPageTitle(text: string): Promise<string> {
     : undefined
 
   return translateTextUsingPageConfig(config, text, {
+    signal,
     extraHashTags: ["pageTitleTranslation"],
     webPageContext: {
       webTitle: text,

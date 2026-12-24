@@ -65,6 +65,7 @@ export interface TranslateTextOptions {
   providerConfig: ProviderConfig
   extraHashTags?: string[]
   webPageContext?: WebPagePromptContext
+  signal?: AbortSignal
 }
 
 /**
@@ -78,6 +79,7 @@ export async function translateTextCore(options: TranslateTextOptions): Promise<
     providerConfig,
     extraHashTags = [],
     webPageContext,
+    signal,
   } = options
 
   const preparedText = prepareTranslationText(text)
@@ -96,13 +98,15 @@ export async function translateTextCore(options: TranslateTextOptions): Promise<
 
   // Add extra hash tags for cache differentiation
   hashComponents.push(...extraHashTags)
+  const hash = await sha256Hex(...hashComponents)
+  signal?.throwIfAborted()
 
   return await sendMessage("enqueueTranslateRequest", {
     text: preparedText,
     langConfig,
     providerConfig,
     scheduleAt: Date.now(),
-    hash: await sha256Hex(...hashComponents),
+    hash,
     webTitle: normalizedWebPageContext?.webTitle,
     webDescription: normalizedWebPageContext?.webDescription,
     webContent: normalizedWebPageContext?.webContent,
