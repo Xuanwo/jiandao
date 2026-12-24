@@ -2,6 +2,7 @@ import type { ContentScriptContext } from "#imports"
 import { subscribeLocalConfig } from "@/utils/config/storage"
 import { PRELOAD_MARGIN_PX, PRELOAD_THRESHOLD } from "@/utils/constants/translate"
 import { detectPageLanguageLightweight } from "@/utils/content/page-language"
+import { cancelPageRequests } from "@/utils/host/translate/page-requests"
 import { ensurePresetStyles } from "@/utils/host/translate/ui/style-injector"
 import { createWordPrefixEmphasisController } from "@/utils/host/word-prefix-emphasis"
 import { logger } from "@/utils/logger"
@@ -120,7 +121,16 @@ export async function bootstrapHostContent(ctx: ContentScriptContext) {
   }
   window.addEventListener("extension:URLChange", handleExtensionUrlChange)
 
+  // The background sees tabs close and frames navigate, but not an iframe that the page removes.
+  // A persisted page can come back, and its paragraphs then need their errors and retry buttons.
+  const handlePageHide = (event: PageTransitionEvent) => {
+    if (manager.isActive && !event.persisted)
+      cancelPageRequests()
+  }
+  window.addEventListener("pagehide", handlePageHide)
+
   ctx.onInvalidated(() => {
+    window.removeEventListener("pagehide", handlePageHide)
     removeHostToast()
     cleanupUrlListener()
     cleanupTranslationShortcut()

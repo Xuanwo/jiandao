@@ -205,8 +205,7 @@ export class PageTranslationManager implements IPageTranslationManager {
       }).catch(error => logger.error("Failed to notify page translation stopped", error))
     }
 
-    // Without a walk, this session has not requested anything yet.
-    if (this.walkId && !keepRequests)
+    if (!keepRequests)
       cancelPageRequests()
 
     this.isPageTranslating = false

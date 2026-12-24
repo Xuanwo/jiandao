@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { TranslationProgress } from "@/types/translation-progress"
 import { beforeEach, expect, it, vi } from "vitest"
-import { onMessage } from "@/utils/message"
+import { onMessage, sendMessage } from "@/utils/message"
 import { configWithMode, nextAnimationFrame, setUpHostContentTests, storeConfig } from "./host-content-harness"
 
 const hostContent = setUpHostContentTests()
@@ -88,5 +88,33 @@ it("user changes the translation mode while the page is translating: Given one p
   }
   finally {
     removeListener()
+  }
+})
+
+it("user stops the translation right after a mode change: Given a restart that kept its requests and has not finished, When the translation stops, Then the kept requests are canceled", async () => {
+  let cancellations = 0
+  let restarting = false
+  const removers = [onMessage("cancelPageTranslationRequests", () => void cancellations++)]
+  try {
+    await storeConfig(configWithMode("bilingual"))
+    hostContent.holdTranslations()
+    await hostContent.start()
+    await vi.waitFor(() => expect(shownMode()).toBe("bilingual"))
+    removers.push(onMessage("setAndNotifyPageTranslationStateChangedByManager", ({ data }) => {
+      if (!data.enabled)
+        return
+      restarting = true
+      return new Promise<void>(() => {})
+    }))
+    await storeConfig(configWithMode("translationOnly"))
+    await vi.waitFor(() => expect(restarting).toBe(true))
+    expect(cancellations).toBe(0)
+
+    await sendMessage("askManagerToTogglePageTranslation", { enabled: false })
+
+    await vi.waitFor(() => expect(cancellations).toBe(1))
+  }
+  finally {
+    removers.forEach(remove => remove())
   }
 })

@@ -44,6 +44,7 @@ async function getOrGenerateWebPageSummary(
   webContent: string,
   providerConfig: ProviderConfig,
   requestQueue: RequestQueue,
+  pageSignal: AbortSignal | undefined,
 ): Promise<string | null> {
   const preparedText = cleanText(webContent)
   if (!preparedText) {
@@ -82,7 +83,10 @@ async function getOrGenerateWebPageSummary(
 
   try {
     // An optional summary failure still informs the shared pace, but must not retry or drain translations.
-    const summary = await requestQueue.enqueue(thunk, Date.now(), cacheKey, { retryPolicy: { decide: () => ({ action: "fail" }) } })
+    const summary = await requestQueue.enqueue(thunk, Date.now(), cacheKey, {
+      retryPolicy: { decide: () => ({ action: "fail" }) },
+      signals: [pageSignal],
+    })
     return summary || null
   }
   catch (error) {
@@ -247,13 +251,14 @@ export function setUpWebPageTranslationQueue(): () => void {
 
   onMessage("getOrGenerateWebPageSummary", async (message) => {
     const { webTitle, webContent, providerConfig } = message.data
+    const signal = pageRequestSignal(message.sender)
 
     if (!webTitle || !webContent) {
       return null
     }
 
     await limits.load()
-    return await getOrGenerateWebPageSummary(webTitle, webContent, providerConfig, requestQueueFor(providerConfig))
+    return await getOrGenerateWebPageSummary(webTitle, webContent, providerConfig, requestQueueFor(providerConfig), signal)
   })
 
   return discardAbandoned
