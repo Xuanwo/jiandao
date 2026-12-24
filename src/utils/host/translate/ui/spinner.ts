@@ -5,10 +5,9 @@ import { TranslationError } from "@/components/translation/error"
 import { createReactShadowHost } from "@/utils/react-shadow-host/create-shadow-host"
 import { TRANSLATION_ERROR_CONTAINER_CLASS } from "../../../constants/dom-labels"
 import { getContainingShadowRoot, getOwnerDocument } from "../../dom/node"
-import { currentPageRequests } from "../page-requests"
 import { translateTextForPage } from "../translate-variants"
 import { ensurePresetStyles } from "./style-injector"
-import { trackTranslationFinished, trackTranslationStarted, translationProgressRun } from "./translation-progress"
+import { currentPageRequests, trackTranslationFinished, trackTranslationStarted, translationProgressRun } from "./translation-progress"
 
 /**
  * Create a lightweight spinner element without React/Shadow DOM overhead

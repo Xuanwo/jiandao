@@ -24,12 +24,5 @@ Title: ${title}
 Content:
 ${preparedText}`
 
-  try {
-    const summary = await requestText(providerConfig, { prompt, temperature: providerConfig.temperature }, { signal })
-    return summary.trim()
-  }
-  catch (error) {
-    signal?.throwIfAborted()
-    throw error
-  }
+  return (await requestText(providerConfig, { prompt, temperature: providerConfig.temperature }, { signal })).trim()
 }

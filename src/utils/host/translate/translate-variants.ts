@@ -1,9 +1,9 @@
 import type { Config } from "@/types/config/config"
 import { resolveProviderConfig } from "@/utils/constants/feature-providers"
 import { getLocalConfig } from "../../config/storage"
-import { currentPageRequests } from "./page-requests"
 import { prepareTranslationText } from "./text-preparation"
 import { translateTextCore } from "./translate-text"
+import { currentPageRequests } from "./ui/translation-progress"
 import { getOrCreateWebPageContext } from "./webpage-context"
 import { getOrGenerateWebPageSummary } from "./webpage-summary"
 

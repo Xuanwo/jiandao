@@ -2,6 +2,8 @@ import type { Config } from "@/types/config/config"
 import type { ProviderConfig } from "@/types/config/provider"
 import type { WebPagePromptContext } from "@/types/content"
 import type { PromptResolver } from "@/utils/host/translate/api/ai"
+import type { Message } from "@/utils/message"
+import { browser } from "#imports"
 import { BATCH_SEPARATOR, BATCH_SEPARATOR_LINE_PATTERN } from "@/utils/constants/prompt"
 import { DEFAULT_MAX_CHARACTER_PER_BATCH, DEFAULT_MAX_ITEMS_PER_BATCH, INITIAL_REQUEST_RATE, MAX_CONCURRENT_PLAIN_HTTP_REQUESTS, MAX_REQUEST_RATE, MIN_REQUEST_RATE, REQUEST_BURST_SECONDS, STALLED_AFTER_TIMEOUTS } from "@/utils/constants/translate"
 import { generateArticleSummary } from "@/utils/content/summary"
@@ -15,12 +17,10 @@ import { onMessage } from "@/utils/message"
 import { getTranslatePrompt } from "@/utils/prompts/translate"
 import { resolveBaseURL } from "@/utils/providers/request"
 import { BatchQueue } from "@/utils/request/batch-queue"
-import { ConnectionSlots } from "@/utils/request/connection-slots"
 import { Pace } from "@/utils/request/pace"
-import { RequestQueue } from "@/utils/request/request-queue"
+import { ConnectionSlots, RequestQueue } from "@/utils/request/request-queue"
 import { getRequestErrorMeta } from "@/utils/request/retry-policy"
 import { serviceLimitsKey, ServiceLimitsStore } from "@/utils/request/service-limits"
-import { pageRequestSignal } from "./page-requests"
 
 export function parseBatchResult(result: string): string[] {
   return result.trim().split(BATCH_SEPARATOR_LINE_PATTERN).map(t => t.trim())
@@ -206,26 +206,53 @@ function createTranslationQueues<TContext>(promptResolver: PromptResolver<TConte
   return { requestQueueFor, batchQueue, discardAbandoned }
 }
 
-/** Returns the function that cancels the requests whose pages no longer need them. */
-export function setUpWebPageTranslationQueue(): () => void {
+export function setUpWebPageTranslationQueue() {
   const limits = new ServiceLimitsStore()
   const { requestQueueFor, batchQueue, discardAbandoned } = createTranslationQueues(getTranslatePrompt, limits)
+  const frameControllers = new Map<string, AbortController>()
+
+  const signalFor = (sender: Message<"enqueueTranslateRequest">["sender"]): AbortSignal | undefined => {
+    const tabId = sender?.tab?.id
+    if (tabId === undefined)
+      return undefined
+    const key = `${tabId}:${sender?.frameId ?? 0}`
+    let controller = frameControllers.get(key)
+    if (!controller)
+      frameControllers.set(key, controller = new AbortController())
+    return controller.signal
+  }
+
+  const abortFrames = (prefix: string, exact = false) => {
+    for (const [key, controller] of frameControllers) {
+      if (exact ? key === prefix : key.startsWith(prefix)) {
+        controller.abort()
+        frameControllers.delete(key)
+      }
+    }
+    discardAbandoned()
+  }
+
+  onMessage("cancelPageTranslationRequests", ({ sender }) => {
+    if (sender?.tab?.id !== undefined)
+      abortFrames(`${sender.tab.id}:${sender.frameId ?? 0}`, true)
+  })
+  browser.tabs?.onRemoved?.addListener(tabId => abortFrames(`${tabId}:`))
+  browser.webNavigation?.onCommitted?.addListener(({ tabId, frameId }) => {
+    abortFrames(frameId === 0 ? `${tabId}:` : `${tabId}:${frameId}`, frameId !== 0)
+  })
 
   onMessage("enqueueTranslateRequest", async (message) => {
     const { data: { text, langConfig, providerConfig, scheduleAt, hash, lateSummaryHash, webTitle, webDescription, webContent, webSummary } } = message
-    // Before any await: a cancellation that arrives while the cache is read must reach this request.
-    const signal = pageRequestSignal(message.sender)
+    // Capture before any await so cancellation arriving during cache read applies.
+    const signal = signalFor(message.sender)
 
-    // Check cache first
     if (hash) {
       const cached = await cacheDb.translationCache.get(hash)
         ?? (lateSummaryHash ? await cacheDb.translationCache.get(lateSummaryHash) : undefined)
-      if (cached) {
+      if (cached)
         return cached.translation
-      }
     }
 
-    let result = ""
     const context: WebPagePromptContext = {
       webTitle: normalizePromptContextValue(webTitle),
       webDescription: normalizePromptContextValue(webDescription),
@@ -233,12 +260,9 @@ export function setUpWebPageTranslationQueue(): () => void {
       webSummary: normalizePromptContextValue(webSummary),
     }
 
-    // Learned limits decide the first batch size and pace, so they must be read before the first request.
     await limits.load()
-    const data = { text, langConfig, providerConfig, hash, scheduleAt, context, signal }
-    result = await batchQueue.enqueue(data)
+    const result = await batchQueue.enqueue({ text, langConfig, providerConfig, hash, scheduleAt, context, signal })
 
-    // Cache the translation result if successful
     if (result && hash) {
       const createdAt = new Date()
       await cacheDb.translationCache.put({ key: hash, translation: result, createdAt })
@@ -251,15 +275,11 @@ export function setUpWebPageTranslationQueue(): () => void {
 
   onMessage("getOrGenerateWebPageSummary", async (message) => {
     const { webTitle, webContent, providerConfig } = message.data
-    const signal = pageRequestSignal(message.sender)
-
-    if (!webTitle || !webContent) {
+    const signal = signalFor(message.sender)
+    if (!webTitle || !webContent)
       return null
-    }
 
     await limits.load()
     return await getOrGenerateWebPageSummary(webTitle, webContent, providerConfig, requestQueueFor(providerConfig), signal)
   })
-
-  return discardAbandoned
 }

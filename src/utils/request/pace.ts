@@ -71,15 +71,11 @@ export class Pace {
 
   recordThrottle() {
     this.streak = 0
-    // Not `this.rate`: that would store the session-only slowdown as a ceiling.
+    // Keep session-only slowdowns out of the stored ceiling.
     this.update({ rate: this.state.rate / 2, ceiling: this.state.rate })
   }
 
-  /**
-   * A local deadline shows a slow service, not a refusal. A ceiling learned
-   * from it would be stored and hold back later sessions, so only this session
-   * slows down, until the next success.
-   */
+  /** Slows only this session on a local deadline; cleared on the next success. */
   recordLocalDeadline() {
     this.streak = 0
     this.localSlowdowns++

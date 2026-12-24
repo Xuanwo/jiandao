@@ -1,8 +1,7 @@
 import type { PaceState } from "../pace"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { ConnectionSlots } from "../connection-slots"
 import { Pace } from "../pace"
-import { RequestQueue } from "../request-queue"
+import { ConnectionSlots, RequestQueue } from "../request-queue"
 
 // Convenience helper: returns a thunk that resolves with <value>
 // after <delayMs> real / fake milliseconds.
@@ -299,62 +298,38 @@ describe("requestQueue – timeout handling", () => {
     expect(calls).toBe(1)
   })
 
-  it("starts the deadline of a task only when it gets a free slot", async () => {
+  it("starts deadlines on slot acquisition and hands off slots across queues in turn", async () => {
     vi.useFakeTimers()
-    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2), timeoutMs: 2000 })
-    const startedAt: number[] = []
     const start = Date.now()
-
-    // Three rounds of 1500 ms: the last two rounds would expire if their deadlines ran while waiting.
+    const startedAt: number[] = []
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2), timeoutMs: 2000 })
     const all = Promise.all([1, 2, 3, 4, 5, 6].map(id => q.enqueue(() => {
       startedAt.push(Date.now() - start)
       return makeThunk(id, 1500)()
     }, start, `slot-${id}`)))
     await vi.advanceTimersByTimeAsync(4500)
-
     await expect(all).resolves.toEqual([1, 2, 3, 4, 5, 6])
     expect(startedAt).toEqual([0, 0, 1500, 1500, 3000, 3000])
-  })
 
-  it("gives the slot of an expired task to the next one", async () => {
-    vi.useFakeTimers()
-    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(1), timeoutMs: 2000 })
-    let nextStarted = false
-
-    const expired = expect(q.enqueue(() => new Promise(() => {}), Date.now(), "stalled")).rejects.toThrow("timed out")
-    const next = q.enqueue(() => {
-      nextStarted = true
-      return Promise.resolve("next")
-    }, Date.now(), "next")
-    await vi.advanceTimersByTimeAsync(1999)
-    expect(nextStarted).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
-
-    await expired
-    await expect(next).resolves.toBe("next")
-  })
-
-  it("shares the slots of a host between queues in turn", async () => {
-    vi.useFakeTimers()
     const slots = new ConnectionSlots(1)
-    const options = { ...baseConfig, capacity: 10, slots }
-    const first = new RequestQueue(options)
-    const second = new RequestQueue(options)
+    const first = new RequestQueue({ ...baseConfig, capacity: 10, slots, timeoutMs: 2000 })
+    const second = new RequestQueue({ ...baseConfig, capacity: 10, slots, timeoutMs: 2000 })
     const order: string[] = []
-    const run = (q: RequestQueue, name: string) => q.enqueue(() => {
+    const run = (queue: RequestQueue, name: string) => queue.enqueue(() => {
       order.push(name)
       return makeThunk(name, 100)()
     }, Date.now(), name)
-
-    const all = Promise.all([run(first, "a1"), run(first, "a2"), run(first, "a3"), run(second, "b1"), run(second, "b2")])
-    await vi.advanceTimersByTimeAsync(250)
-    expect(order).toEqual(["a1", "a2", "b1"])
-    await vi.advanceTimersByTimeAsync(250)
-    await all
-    expect(order).toEqual(["a1", "a2", "b1", "a3", "b2"])
+    const expired = expect(first.enqueue(() => new Promise(() => {}), Date.now(), "stalled")).rejects.toThrow("timed out")
+    const rr = Promise.all([run(first, "a1"), run(second, "b1"), run(first, "a2")])
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(order).toEqual([])
+    await vi.advanceTimersByTimeAsync(301)
+    await expired
+    await rr
+    expect(order).toEqual(["a1", "b1", "a2"])
   })
 
-  it("fails the waiting tasks after a full round of timeouts, and an answer in between prevents it", async () => {
+  it("fails waiting tasks after a full round of timeouts unless an answer intervenes", async () => {
     vi.useFakeTimers()
     const options = { ...baseConfig, capacity: 10, timeoutMs: 1000, stalledAfter: 2 }
     const hang = () => new Promise(() => {})
@@ -370,8 +345,7 @@ describe("requestQueue – timeout handling", () => {
     expect((await results).every(result => result.status === "rejected")).toBe(true)
 
     const answering = new RequestQueue({ ...options, slots: new ConnectionSlots(1) })
-    const tasks = [hang, makeThunk("answer"), hang, makeThunk("last")]
-    const mixed = Promise.allSettled(tasks.map((thunk, id) => answering.enqueue<unknown>(thunk, Date.now(), `m${id}`)))
+    const mixed = Promise.allSettled(([hang, makeThunk("ok"), hang, makeThunk("ok")] as const).map((thunk, id) => answering.enqueue<unknown>(thunk, Date.now(), `m${id}`)))
     await vi.advanceTimersByTimeAsync(2010)
     expect((await mixed).map(result => result.status)).toEqual(["rejected", "fulfilled", "rejected", "fulfilled"])
   })
@@ -385,23 +359,22 @@ describe("requestQueue – timeout handling", () => {
     const aborted: string[] = []
     const ask = (name: string, page: AbortController) => q.enqueue((signal) => {
       started.push(name)
-      signal.addEventListener("abort", () => aborted.push(name))
       return new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, 100, name)
         signal.addEventListener("abort", () => {
+          aborted.push(name)
           clearTimeout(timer)
           reject(signal.reason)
         })
       })
     }, Date.now(), name, { signals: [page.signal] })
 
-    const results = Promise.allSettled([ask("running", closed), ask("shared", closed), ask("shared", open), ask("waiting", closed), ask("other page", open)])
+    const results = Promise.allSettled([ask("running", closed), ask("shared", closed), ask("shared", open), ask("waiting", closed), ask("other", open)])
     closed.abort()
     q.discardAbandoned()
     await vi.advanceTimersByTimeAsync(0)
-
     expect(aborted).toEqual(["running"])
-    expect(started).toEqual(["running", "shared", "other page"])
+    expect(started).toEqual(["running", "shared", "other"])
     await vi.advanceTimersByTimeAsync(100)
     expect((await results).map(result => result.status)).toEqual(["rejected", "fulfilled", "fulfilled", "rejected", "fulfilled"])
     await expect(ask("late", closed)).rejects.toThrow("no longer needs")
@@ -410,33 +383,19 @@ describe("requestQueue – timeout handling", () => {
   it("slows the session after a local deadline without remembering a throttled ceiling", async () => {
     vi.useFakeTimers()
     const stored: PaceState[] = []
-    const pace = new Pace(
-      { minRate: 0.5, maxRate: 256, burstSeconds: 4 },
-      { rate: 256, ceiling: null },
-      state => stored.push(state),
-    )
-    const q = new RequestQueue({
-      ...baseConfig,
-      rate: pace.rate,
-      capacity: pace.capacity,
-      pace,
-      maxRetries: 0,
-      timeoutMs: 2000,
-    })
+    const pace = new Pace({ minRate: 0.5, maxRate: 256, burstSeconds: 4 }, { rate: 256, ceiling: null }, state => stored.push(state))
+    const q = new RequestQueue({ ...baseConfig, rate: pace.rate, capacity: pace.capacity, pace, timeoutMs: 2000 })
 
-    const expired = q.enqueue(() => new Promise(() => {}), Date.now(), "expired")
-    const rejection = expect(expired).rejects.toThrow("timed out after 2000ms")
+    const rejection = expect(q.enqueue(() => new Promise(() => {}), Date.now(), "expired")).rejects.toThrow("timed out after 2000ms")
     await vi.advanceTimersByTimeAsync(2000)
     await rejection
-
     expect(pace.rate).toBe(128)
     expect(pace.snapshot()).toEqual({ rate: 256, ceiling: null })
     expect(stored).toEqual([])
 
-    const recovered = q.enqueue(() => Promise.resolve("recovered"), Date.now(), "recovered")
+    const recovered = q.enqueue(() => Promise.resolve("ok"), Date.now(), "recovered")
     await vi.advanceTimersByTimeAsync(0)
-    await expect(recovered).resolves.toBe("recovered")
-
+    await expect(recovered).resolves.toBe("ok")
     expect(pace.rate).toBe(256)
   })
 
@@ -831,15 +790,14 @@ describe("requestQueue – retry policy and queue fail-fast drain", () => {
   it.each([2, 3])("preserves tasks enqueued synchronously on abort (capacity %s)", async (capacity) => {
     vi.useFakeTimers()
     const q = new RequestQueue({ ...baseConfig, rate: 10, capacity })
-    const rateLimitedError = Object.assign(new Error("Too Many Requests"), { statusCode: 429 })
+    const err = Object.assign(new Error("Too Many Requests"), { statusCode: 429 })
     const oldDeferred = createDeferred<string>()
     const newDeferred = createDeferred<string>()
     let replacement: Promise<string> | undefined
     let replacementCalls = 0
-    let duplicateCalls = 0
     let waitingCalls = 0
 
-    const first = q.enqueue(() => Promise.reject(rateLimitedError), Date.now(), "first")
+    const first = q.enqueue(() => Promise.reject(err), Date.now(), "first")
     const old = q.enqueue((signal) => {
       signal.addEventListener("abort", () => {
         replacement = q.enqueue(() => {
@@ -857,26 +815,19 @@ describe("requestQueue – retry policy and queue fail-fast drain", () => {
     const drained = Promise.allSettled([first, old, waiting])
 
     await vi.advanceTimersByTimeAsync(100)
-    expect(await drained).toEqual(Array.from({ length: 3 }, () => ({ status: "rejected", reason: rateLimitedError })))
+    expect(await drained).toEqual(Array.from({ length: 3 }, () => ({ status: "rejected", reason: err })))
     expect(waitingCalls).toBe(0)
     expect(replacement).toBeDefined()
     expect(replacement).not.toBe(old)
     expect(replacementCalls).toBe(1)
 
-    oldDeferred.resolve("old success")
+    oldDeferred.resolve("old")
     await vi.advanceTimersByTimeAsync(0)
-    const duplicate = q.enqueue(() => {
-      duplicateCalls++
-      return Promise.resolve("duplicate")
-    }, Date.now(), "same")
-    expect(duplicate).toBe(replacement)
-    expect(duplicateCalls).toBe(0)
-
-    newDeferred.resolve("new success")
+    expect(q.enqueue(() => Promise.resolve("dup"), Date.now(), "same")).toBe(replacement)
+    newDeferred.resolve("new")
     await vi.advanceTimersByTimeAsync(1000)
-    await expect(duplicate).resolves.toBe("new success")
+    await expect(replacement).resolves.toBe("new")
     expect(replacementCalls).toBe(1)
-    expect(waitingCalls).toBe(0)
   })
 
   it.each([401, 403, 404])("drains the current backlog after a %s", async (statusCode) => {

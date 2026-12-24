@@ -1,15 +1,23 @@
+import assert from "node:assert/strict"
+import { setTimeout } from "node:timers/promises"
 import { configureService, launchBrowser, pressTranslateShortcut, reportFailure } from "./browser.mjs"
 import { OTHER_REQUEST_PREFIXES, setupDocumentFor, startFakeService } from "./fake-service.mjs"
 
-export function isSummary({ messages }) {
-  return messages[0].content.startsWith(OTHER_REQUEST_PREFIXES.summary)
+export const isSummary = ({ messages }) => messages[0].content.startsWith(OTHER_REQUEST_PREFIXES.summary)
+
+export async function until(condition, message, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  while (!await condition()) {
+    assert.ok(Date.now() < deadline, message)
+    await setTimeout(50)
+  }
 }
 
 export async function withArticle(test, serviceOptions, action) {
   let active = false
   const service = await startFakeService({
-    delayMs: request => active ? (serviceOptions.delayMs?.(request) ?? 0) : 0,
-    statusCode: request => active ? (serviceOptions.statusCode?.(request) ?? 200) : 200,
+    delayMs: r => active ? (serviceOptions.delayMs?.(r) ?? 0) : 0,
+    statusCode: r => active ? (serviceOptions.statusCode?.(r) ?? 200) : 200,
   })
   let context
   let failed = false
@@ -21,10 +29,10 @@ export async function withArticle(test, serviceOptions, action) {
     await browser.page.getByRole("switch", { name: "Use page context", checked: true }).waitFor()
     const article = await context.newPage()
     await article.goto(`${service.origin}${serviceOptions.path ?? "/article"}`)
-    const requestsBefore = service.completions().length
+    const before = service.completions().length
     active = true
     await pressTranslateShortcut(article)
-    await action(article, () => service.completions().slice(requestsBefore))
+    await action(article, () => service.completions().slice(before))
   }
   catch (error) {
     failed = true
@@ -32,15 +40,15 @@ export async function withArticle(test, serviceOptions, action) {
     throw error
   }
   finally {
-    const preserveFailure = (error) => {
+    const keep = (error) => {
       if (!failed)
         throw error
     }
     try {
-      await context?.close().catch(preserveFailure)
+      await context?.close().catch(keep)
     }
     finally {
-      await service.close().catch(preserveFailure)
+      await service.close().catch(keep)
     }
   }
 }

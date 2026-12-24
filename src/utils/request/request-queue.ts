@@ -1,9 +1,35 @@
-import type { ConnectionSlots } from "./connection-slots"
 import type { Pace } from "./pace"
 import type { RequestErrorMeta, RequestRetryPolicy } from "./retry-policy"
 import { getRandomUUID } from "@/utils/crypto-polyfill"
 import { BinaryHeapPQ } from "./priority-queue"
 import { attachRequestErrorMeta, defaultRequestRetryPolicy, getRequestErrorMeta } from "./retry-policy"
+
+/** Limits concurrent requests across queues sharing a host, resuming blocked queues in turn. */
+export class ConnectionSlots {
+  private used = 0
+  private readonly blocked = new Set<() => void>()
+
+  constructor(private readonly limit: number) {}
+
+  acquire(resume: () => void): boolean {
+    if (this.used >= this.limit) {
+      this.blocked.add(resume)
+      return false
+    }
+    this.used++
+    return true
+  }
+
+  release() {
+    this.used--
+    for (const resume of [...this.blocked]) {
+      if (this.used >= this.limit)
+        return
+      this.blocked.delete(resume)
+      resume()
+    }
+  }
+}
 
 export interface RequestTask {
   id: string

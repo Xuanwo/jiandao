@@ -7,7 +7,6 @@ import { ensureInitializedConfig } from "./config"
 import { setUpDatabaseCleanup } from "./db-cleanup"
 import { setupIframeInjection } from "./iframe-injection"
 import { setupLLMGenerateTextMessageHandlers } from "./llm-generate-text"
-import { setupPageRequestCancellation } from "./page-requests"
 import { setupTranslationProgress } from "./translation-progress"
 import { setUpWebPageTranslationQueue } from "./translation-queues"
 import { translationMessage } from "./translation-signal"
@@ -33,7 +32,7 @@ export default defineBackground({
     translationMessage()
     setupTranslationProgress()
 
-    setupPageRequestCancellation(setUpWebPageTranslationQueue())
+    setUpWebPageTranslationQueue()
     void setUpDatabaseCleanup()
 
     setupLLMGenerateTextMessageHandlers()

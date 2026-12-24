@@ -8,10 +8,9 @@ import { hasNoWalkAncestor, isDontWalkIntoAndDontTranslateAsChildElement, isDont
 import { deepQueryTopLevelSelector } from "@/utils/host/dom/find"
 import { walkAndLabelElement } from "@/utils/host/dom/traversal"
 import { removeAllTranslatedWrapperNodes, translateWalkedElement } from "@/utils/host/translate/node-manipulation"
-import { cancelPageRequests } from "@/utils/host/translate/page-requests"
 import { validateTranslationConfigAndToast } from "@/utils/host/translate/translate-text"
 import { translateTextForPageTitle } from "@/utils/host/translate/translate-variants"
-import { resetTranslationProgress } from "@/utils/host/translate/ui/translation-progress"
+import { cancelPageRequests, resetTranslationProgress } from "@/utils/host/translate/ui/translation-progress"
 import { getOrCreateWebPageContext } from "@/utils/host/translate/webpage-context"
 import { resetWebPageSummaryWait } from "@/utils/host/translate/webpage-summary"
 import { logger } from "@/utils/logger"
@@ -19,11 +18,6 @@ import { sendMessage } from "@/utils/message"
 
 type SimpleIntersectionOptions = Omit<IntersectionObserverInit, "threshold"> & {
   threshold?: number
-}
-
-interface RestartOptions {
-  /** Let unfinished translation requests run on, for a restart that asks for the same texts again. */
-  keepRequests?: boolean
 }
 
 interface IPageTranslationManager {
@@ -48,7 +42,7 @@ interface IPageTranslationManager {
    * Refreshes translation after an in-document route change without disabling
    * the tab-level page translation session.
    */
-  restart: (options?: RestartOptions) => Promise<void>
+  restart: (options?: { keepRequests?: boolean }) => Promise<void>
 }
 
 export class PageTranslationManager implements IPageTranslationManager {
@@ -181,7 +175,7 @@ export class PageTranslationManager implements IPageTranslationManager {
     this.stopInternal({ notify: true })
   }
 
-  async restart({ keepRequests = false }: RestartOptions = {}): Promise<void> {
+  async restart({ keepRequests = false }: { keepRequests?: boolean } = {}): Promise<void> {
     if (!this.isPageTranslating) {
       await this.start()
       return
@@ -191,7 +185,7 @@ export class PageTranslationManager implements IPageTranslationManager {
     await this.start()
   }
 
-  private stopInternal({ notify, keepRequests = false }: { notify: boolean } & RestartOptions): void {
+  private stopInternal({ notify, keepRequests = false }: { notify: boolean, keepRequests?: boolean }): void {
     if (!this.isPageTranslating) {
       console.warn("PageTranslationManager is already inactive")
       return
