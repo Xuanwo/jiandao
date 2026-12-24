@@ -1,6 +1,7 @@
+import type { PaceState } from "../pace"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Pace } from "../pace"
-import { RequestQueue } from "../request-queue"
+import { ConnectionSlots, RequestQueue } from "../request-queue"
 
 // Convenience helper: returns a thunk that resolves with <value>
 // after <delayMs> real / fake milliseconds.
@@ -276,21 +277,126 @@ describe("requestQueue – timeout handling", () => {
     vi.useFakeTimers()
     const q = new RequestQueue({
       ...baseConfig,
+      maxRetries: 2,
       timeoutMs: 2000,
     })
 
-    // Task that takes 3000ms (longer than 2000ms timeout)
-    const slowThunk = () => new Promise(resolve =>
-      setTimeout(resolve, 3000, "too-slow"),
-    )
+    let signal: AbortSignal | undefined
+    let calls = 0
+    const slowThunk = (attemptSignal: AbortSignal) => {
+      calls++
+      signal = attemptSignal
+      return new Promise(resolve => setTimeout(resolve, 3000, "too-slow"))
+    }
 
     const promise = q.enqueue(slowThunk, Date.now(), "slow")
+    const rejection = expect(promise).rejects.toThrow("timed out after 2000ms")
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejection
+    expect(signal?.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(calls).toBe(1)
+  })
 
-    // Advance to timeout
-    vi.advanceTimersByTime(2000)
+  it("starts deadlines on slot acquisition and hands off slots across queues in turn", async () => {
+    vi.useFakeTimers()
+    const start = Date.now()
+    const startedAt: number[] = []
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2), timeoutMs: 2000 })
+    const all = Promise.all([1, 2, 3, 4, 5, 6].map(id => q.enqueue(() => {
+      startedAt.push(Date.now() - start)
+      return makeThunk(id, 1500)()
+    }, start, `slot-${id}`)))
+    await vi.advanceTimersByTimeAsync(4500)
+    await expect(all).resolves.toEqual([1, 2, 3, 4, 5, 6])
+    expect(startedAt).toEqual([0, 0, 1500, 1500, 3000, 3000])
 
-    await expect(promise).rejects.toThrow("Task")
-    await expect(promise).rejects.toThrow("timed out after 2000ms")
+    const slots = new ConnectionSlots(1)
+    const first = new RequestQueue({ ...baseConfig, capacity: 10, slots, timeoutMs: 2000 })
+    const second = new RequestQueue({ ...baseConfig, capacity: 10, slots, timeoutMs: 2000 })
+    const order: string[] = []
+    const run = (queue: RequestQueue, name: string) => queue.enqueue(() => {
+      order.push(name)
+      return makeThunk(name, 100)()
+    }, Date.now(), name)
+    const expired = expect(first.enqueue(() => new Promise(() => {}), Date.now(), "stalled")).rejects.toThrow("timed out")
+    const rr = Promise.all([run(first, "a1"), run(second, "b1"), run(first, "a2")])
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(order).toEqual([])
+    await vi.advanceTimersByTimeAsync(301)
+    await expired
+    await rr
+    expect(order).toEqual(["a1", "b1", "a2"])
+  })
+
+  it("fails waiting tasks after a full round of timeouts unless an answer intervenes", async () => {
+    vi.useFakeTimers()
+    const options = { ...baseConfig, capacity: 10, timeoutMs: 1000, stalledAfter: 2 }
+    const hang = () => new Promise(() => {})
+
+    const stalled = new RequestQueue({ ...options, slots: new ConnectionSlots(1) })
+    const results = Promise.allSettled([1, 2, 3, 4, 5].map(id => stalled.enqueue(hang, Date.now(), `s${id}`)))
+    let settled = false
+    void results.then(() => settled = true)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(settled).toBe(true)
+    expect((await results).every(result => result.status === "rejected")).toBe(true)
+
+    const answering = new RequestQueue({ ...options, slots: new ConnectionSlots(1) })
+    const mixed = Promise.allSettled(([hang, makeThunk("ok"), hang, makeThunk("ok")] as const).map((thunk, id) => answering.enqueue<unknown>(thunk, Date.now(), `m${id}`)))
+    await vi.advanceTimersByTimeAsync(2010)
+    expect((await mixed).map(result => result.status)).toEqual(["rejected", "fulfilled", "rejected", "fulfilled"])
+  })
+
+  it("discards a task only when every page that asked for it is gone", async () => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, capacity: 10, slots: new ConnectionSlots(2) })
+    const closed = new AbortController()
+    const open = new AbortController()
+    const started: string[] = []
+    const aborted: string[] = []
+    const ask = (name: string, page: AbortController) => q.enqueue((signal) => {
+      started.push(name)
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 100, name)
+        signal.addEventListener("abort", () => {
+          aborted.push(name)
+          clearTimeout(timer)
+          reject(signal.reason)
+        })
+      })
+    }, Date.now(), name, { signals: [page.signal] })
+
+    const results = Promise.allSettled([ask("running", closed), ask("shared", closed), ask("shared", open), ask("waiting", closed), ask("other", open)])
+    closed.abort()
+    q.discardAbandoned()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(aborted).toEqual(["running"])
+    expect(started).toEqual(["running", "shared", "other"])
+    await vi.advanceTimersByTimeAsync(100)
+    expect((await results).map(result => result.status)).toEqual(["rejected", "fulfilled", "fulfilled", "rejected", "fulfilled"])
+    await expect(ask("late", closed)).rejects.toThrow("no longer needs")
+  })
+
+  it("slows the session after a local deadline without remembering a throttled ceiling", async () => {
+    vi.useFakeTimers()
+    const stored: PaceState[] = []
+    const pace = new Pace({ minRate: 0.5, maxRate: 256, burstSeconds: 4 }, { rate: 256, ceiling: null }, state => stored.push(state))
+    const q = new RequestQueue({ ...baseConfig, rate: pace.rate, capacity: pace.capacity, pace, timeoutMs: 2000 })
+
+    const rejection = expect(q.enqueue(() => new Promise(() => {}), Date.now(), "expired")).rejects.toThrow("timed out after 2000ms")
+    await vi.advanceTimersByTimeAsync(2000)
+    await rejection
+    expect(pace.rate).toBe(128)
+    expect(pace.snapshot()).toEqual({ rate: 256, ceiling: null })
+    expect(stored).toEqual([])
+
+    const recovered = q.enqueue(() => Promise.resolve("ok"), Date.now(), "recovered")
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(recovered).resolves.toBe("ok")
+    expect(pace.rate).toBe(256)
   })
 
   it("resolves task when it completes before timeout", async () => {
@@ -681,6 +787,49 @@ describe("requestQueue – retry policy and queue fail-fast drain", () => {
     await expect(newPromise).resolves.toBe("new success")
   })
 
+  it.each([2, 3])("preserves tasks enqueued synchronously on abort (capacity %s)", async (capacity) => {
+    vi.useFakeTimers()
+    const q = new RequestQueue({ ...baseConfig, rate: 10, capacity })
+    const err = Object.assign(new Error("Too Many Requests"), { statusCode: 429 })
+    const oldDeferred = createDeferred<string>()
+    const newDeferred = createDeferred<string>()
+    let replacement: Promise<string> | undefined
+    let replacementCalls = 0
+    let waitingCalls = 0
+
+    const first = q.enqueue(() => Promise.reject(err), Date.now(), "first")
+    const old = q.enqueue((signal) => {
+      signal.addEventListener("abort", () => {
+        replacement = q.enqueue(() => {
+          replacementCalls++
+          return newDeferred.promise
+        }, Date.now(), "same")
+        replacement.catch(() => {})
+      }, { once: true })
+      return oldDeferred.promise
+    }, Date.now(), "same")
+    const waiting = q.enqueue(() => {
+      waitingCalls++
+      return Promise.resolve("waiting")
+    }, Date.now() + 1000, "waiting")
+    const drained = Promise.allSettled([first, old, waiting])
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await drained).toEqual(Array.from({ length: 3 }, () => ({ status: "rejected", reason: err })))
+    expect(waitingCalls).toBe(0)
+    expect(replacement).toBeDefined()
+    expect(replacement).not.toBe(old)
+    expect(replacementCalls).toBe(1)
+
+    oldDeferred.resolve("old")
+    await vi.advanceTimersByTimeAsync(0)
+    expect(q.enqueue(() => Promise.resolve("dup"), Date.now(), "same")).toBe(replacement)
+    newDeferred.resolve("new")
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(replacement).resolves.toBe("new")
+    expect(replacementCalls).toBe(1)
+  })
+
   it.each([401, 403, 404])("drains the current backlog after a %s", async (statusCode) => {
     vi.useFakeTimers()
 
@@ -779,6 +928,33 @@ describe("requestQueue – paced by the service", () => {
 
     await expect(q.enqueue(() => Promise.reject(new Error("Request timed out")), Date.now(), "c")).rejects.toThrow()
     expect(pace.snapshot()).toEqual({ rate: 2, ceiling: 4 })
+  })
+
+  it("reports an optional throttled task without retrying or draining translations", async () => {
+    vi.useFakeTimers()
+    const pace = new Pace(limits, { rate: 8, ceiling: null })
+    const q = new RequestQueue({ ...baseConfig, rate: pace.rate, capacity: pace.capacity, pace, maxRetries: 2 })
+    const inFlight = createDeferred<string>()
+    let summaryCalls = 0
+    let translationSignal: AbortSignal | undefined
+    const body = q.enqueue((signal) => {
+      translationSignal = signal
+      return inFlight.promise
+    }, Date.now(), "body")
+    const waiting = q.enqueue(async () => "waiting", Date.now() + 100, "waiting")
+    const summary = q.enqueue(async () => {
+      summaryCalls++
+      throw rateLimitError()
+    }, Date.now(), "summary", { retryPolicy: { decide: () => ({ action: "fail" }) } })
+    await expect(summary).rejects.toThrow("429")
+    expect(pace.snapshot()).toEqual({ rate: 4, ceiling: 8 })
+    expect(translationSignal?.aborted).toBe(false)
+    inFlight.resolve("translated")
+    await expect(body).resolves.toBe("translated")
+    await vi.advanceTimersByTimeAsync(100)
+    await expect(waiting).resolves.toBe("waiting")
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(summaryCalls).toBe(1)
   })
 
   it("reports each success to the pace", async () => {

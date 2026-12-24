@@ -10,8 +10,9 @@ import { walkAndLabelElement } from "@/utils/host/dom/traversal"
 import { removeAllTranslatedWrapperNodes, translateWalkedElement } from "@/utils/host/translate/node-manipulation"
 import { validateTranslationConfigAndToast } from "@/utils/host/translate/translate-text"
 import { translateTextForPageTitle } from "@/utils/host/translate/translate-variants"
-import { resetTranslationProgress } from "@/utils/host/translate/ui/translation-progress"
+import { cancelPageRequests, resetTranslationProgress } from "@/utils/host/translate/ui/translation-progress"
 import { getOrCreateWebPageContext } from "@/utils/host/translate/webpage-context"
+import { resetWebPageSummaryWait } from "@/utils/host/translate/webpage-summary"
 import { logger } from "@/utils/logger"
 import { sendMessage } from "@/utils/message"
 
@@ -41,7 +42,7 @@ interface IPageTranslationManager {
    * Refreshes translation after an in-document route change without disabling
    * the tab-level page translation session.
    */
-  restart: () => Promise<void>
+  restart: (options?: { keepRequests?: boolean }) => Promise<void>
 }
 
 export class PageTranslationManager implements IPageTranslationManager {
@@ -122,6 +123,7 @@ export class PageTranslationManager implements IPageTranslationManager {
       if (generation !== this.startGeneration)
         return
       resetTranslationProgress()
+      resetWebPageSummaryWait()
       await this.primeDocumentTitleContext(
         config.translate.enableAIContentAware,
       )
@@ -173,17 +175,17 @@ export class PageTranslationManager implements IPageTranslationManager {
     this.stopInternal({ notify: true })
   }
 
-  async restart(): Promise<void> {
+  async restart({ keepRequests = false }: { keepRequests?: boolean } = {}): Promise<void> {
     if (!this.isPageTranslating) {
       await this.start()
       return
     }
 
-    this.stopInternal({ notify: false })
+    this.stopInternal({ notify: false, keepRequests })
     await this.start()
   }
 
-  private stopInternal({ notify }: { notify: boolean }): void {
+  private stopInternal({ notify, keepRequests = false }: { notify: boolean, keepRequests?: boolean }): void {
     if (!this.isPageTranslating) {
       console.warn("PageTranslationManager is already inactive")
       return
@@ -196,6 +198,9 @@ export class PageTranslationManager implements IPageTranslationManager {
         url: window.location.href,
       }).catch(error => logger.error("Failed to notify page translation stopped", error))
     }
+
+    if (!keepRequests)
+      cancelPageRequests()
 
     this.isPageTranslating = false
     this.walkId = null

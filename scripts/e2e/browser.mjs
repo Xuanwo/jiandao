@@ -113,8 +113,8 @@ const SECRET_FIELD = /^(\s*- textbox "[^"]*(?:key|token|authorization|password)[
  * When E2E_ARTIFACTS names a directory, it also saves a screenshot of each
  * page there.
  */
-export async function reportFailure(test, context) {
-  if (!test.error || !context)
+export async function reportFailure(test, context, ...caughtErrors) {
+  if ((!caughtErrors.length && !test.error) || !context)
     return
   const events = browserEvents.get(context) ?? []
   test.diagnostic(`browser events (last ${events.length}):\n${events.join("\n") || "(none)"}`)

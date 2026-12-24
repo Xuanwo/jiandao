@@ -1,11 +1,24 @@
 import type { TranslationProgress } from "@/types/translation-progress"
 import { EMPTY_TRANSLATION_PROGRESS } from "@/types/translation-progress"
+import { logger } from "@/utils/logger"
 import { sendMessage } from "@/utils/message"
 
 const REPORT_DELAY_MS = 150
 
 let progress: TranslationProgress = EMPTY_TRANSLATION_PROGRESS
 let reportTimer: ReturnType<typeof setTimeout> | null = null
+let run = 0
+let pageRequests = new AbortController()
+
+export function currentPageRequests(): AbortSignal {
+  return pageRequests.signal
+}
+
+export function cancelPageRequests(): void {
+  pageRequests.abort()
+  pageRequests = new AbortController()
+  void sendMessage("cancelPageTranslationRequests").catch(error => logger.warn("Failed to cancel translation requests", error))
+}
 
 function report() {
   // The background may be asleep or the extension reloading; progress is
@@ -36,7 +49,13 @@ export function trackTranslationFinished(succeeded: boolean) {
   scheduleReport()
 }
 
+/** Changes with every reset, so that a paragraph from before it is not counted after it. */
+export function translationProgressRun(): number {
+  return run
+}
+
 export function resetTranslationProgress() {
+  run++
   progress = EMPTY_TRANSLATION_PROGRESS
   if (reportTimer) {
     clearTimeout(reportTimer)

@@ -94,6 +94,28 @@ describe("translation cache key", () => {
     expect(secondKey).toBe(firstKey)
   })
 
+  it("user turns on page context: Given a translation made while it was off, When the same paragraph is translated without a summary, Then the late-summary key does not match the earlier translation", async () => {
+    const keys: (string | undefined)[] = []
+    const removeListener = onMessage("enqueueTranslateRequest", async (message) => {
+      keys.push(message.data.hash, message.data.lateSummaryHash)
+      return "translated"
+    })
+    try {
+      const options = { text: "The release adds a new setting.", langConfig, providerConfig }
+      await translateTextCore({ ...options, webPageContext: { ...basePageContext, webSummary: undefined } })
+      await translateTextCore({ ...options, webPageContext: { ...basePageContext, webSummary: undefined }, expectsSummary: true })
+      await translateTextCore({ ...options, webPageContext: basePageContext, expectsSummary: true })
+    }
+    finally {
+      removeListener()
+    }
+
+    const [offKey, offLateKey, , lateKey, summaryKey, summaryLateKey] = keys
+    expect(offLateKey).toBeUndefined()
+    expect(summaryLateKey).toBe(lateKey)
+    expect(new Set([offKey, lateKey, summaryKey]).size).toBe(3)
+  })
+
   it("user gets a cached translation: Given a custom prompt that sends no page context to the model, When the page title, description, content and summary are different, Then both translations use one cache entry", async () => {
     await saveTranslatePrompt("{{input}}")
 

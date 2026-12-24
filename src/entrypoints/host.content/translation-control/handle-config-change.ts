@@ -15,7 +15,8 @@ export function handleTranslationModeChange(
 
   // restart() keeps the page translation on for the tab: unlike stop(), it does not tell the background that translation is off.
   if (modeChanged && manager.isActive) {
-    void manager.restart()
+    // The new mode asks for mostly the same texts, so requests under way are still useful.
+    void manager.restart({ keepRequests: true })
   }
 }
 

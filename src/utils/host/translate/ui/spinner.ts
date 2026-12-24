@@ -7,7 +7,7 @@ import { TRANSLATION_ERROR_CONTAINER_CLASS } from "../../../constants/dom-labels
 import { getContainingShadowRoot, getOwnerDocument } from "../../dom/node"
 import { translateTextForPage } from "../translate-variants"
 import { ensurePresetStyles } from "./style-injector"
-import { trackTranslationFinished, trackTranslationStarted } from "./translation-progress"
+import { currentPageRequests, trackTranslationFinished, trackTranslationStarted, translationProgressRun } from "./translation-progress"
 
 /**
  * Create a lightweight spinner element without React/Shadow DOM overhead
@@ -87,12 +87,17 @@ export async function getTranslatedTextAndRemoveSpinner(
 ): Promise<string | undefined> {
   let translatedText: string | undefined
   let succeeded = false
+  const requests = currentPageRequests()
+  const progressRun = translationProgressRun()
 
   try {
     translatedText = await translateTextForPage(textContent)
     succeeded = true
   }
   catch (error) {
+    if (requests.aborted)
+      return undefined
+
     const errorComponent = React.createElement(TranslationError, {
       nodes,
       error: error instanceof Error ? error : new Error(String(error)),
@@ -115,7 +120,8 @@ export async function getTranslatedTextAndRemoveSpinner(
   }
   finally {
     spinner.remove()
-    trackTranslationFinished(succeeded)
+    if (progressRun === translationProgressRun())
+      trackTranslationFinished(succeeded)
   }
 
   return translatedText

@@ -66,4 +66,33 @@ describe("pace", () => {
     pace.recordThrottle()
     expect(changes).toEqual([{ rate: 128, ceiling: 256 }])
   })
+
+  describe("local deadline", () => {
+    it("slows only the current session down to the minimum and recovers on success", () => {
+      const changes: PaceState[] = []
+      const pace = new Pace(limits, { rate: 256, ceiling: null }, state => changes.push(state))
+
+      pace.recordLocalDeadline()
+      expect(pace.rate).toBe(128)
+      expect(pace.capacity).toBe(512)
+      expect(pace.snapshot()).toEqual({ rate: 256, ceiling: null })
+      expect(changes).toEqual([])
+
+      for (let i = 0; i < 11; i++)
+        pace.recordLocalDeadline()
+      expect(pace.rate).toBe(0.5)
+      expect(pace.snapshot()).toEqual({ rate: 256, ceiling: null })
+
+      pace.recordSuccess()
+      expect(pace.rate).toBe(256)
+    })
+
+    it("keeps the slowdown out of the ceiling that a real throttle records", () => {
+      const pace = new Pace(limits, { rate: 256, ceiling: null })
+      pace.recordLocalDeadline()
+      pace.recordThrottle()
+      expect(pace.snapshot()).toEqual({ rate: 128, ceiling: 256 })
+      expect(pace.rate).toBe(64)
+    })
+  })
 })

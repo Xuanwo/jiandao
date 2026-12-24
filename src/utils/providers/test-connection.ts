@@ -6,8 +6,8 @@ import { getTranslatePrompt } from "@/utils/prompts/translate"
 
 /**
  * How long a check waits for the service. Page translation gives a request
- * 20 seconds, so a service that needs longer for one word would not
- * translate a page either.
+ * 60 seconds for a whole batch, so a service that needs half of that for one
+ * word would rarely finish a page.
  */
 export const CONNECTION_CHECK_TIMEOUT_MS = 30_000
 
