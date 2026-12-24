@@ -110,13 +110,13 @@ describe("pace", () => {
       expect(pace.capacity).toBe(512)
     })
 
-    it("still lets a real throttle record a ceiling", () => {
+    it("keeps the slowdown out of the ceiling that a real throttle records", () => {
       const pace = new Pace(limits, { rate: 256, ceiling: null })
 
       pace.recordLocalDeadline()
       pace.recordThrottle()
 
-      expect(pace.snapshot()).toEqual({ rate: 64, ceiling: 128 })
+      expect(pace.snapshot()).toEqual({ rate: 128, ceiling: 256 })
       expect(pace.rate).toBe(64)
     })
   })

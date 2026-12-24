@@ -71,10 +71,8 @@ export class Pace {
 
   recordThrottle() {
     this.streak = 0
-    const throttledRate = this.rate
-    // The slowdown is now part of the learned rate; keeping it would apply it twice.
-    this.localSlowdowns = 0
-    this.update({ rate: throttledRate / 2, ceiling: throttledRate })
+    // Not `this.rate`: that would store the session-only slowdown as a ceiling.
+    this.update({ rate: this.state.rate / 2, ceiling: this.state.rate })
   }
 
   /**
