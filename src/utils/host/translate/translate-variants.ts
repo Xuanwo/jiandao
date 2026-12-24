@@ -43,6 +43,7 @@ async function translateTextUsingPageConfig(
   options: {
     extraHashTags?: string[]
     webPageContext?: { webTitle?: string | null, webDescription?: string | null, webContent?: string | null, webSummary?: string | null }
+    expectsSummary?: boolean
     signal?: AbortSignal
   } = {},
 ): Promise<string> {
@@ -73,6 +74,7 @@ export async function translateTextForPage(text: string): Promise<string> {
 
   return translateTextUsingPageConfig(config, text, {
     webPageContext,
+    expectsSummary: config.translate.enableAIContentAware,
     signal,
   })
 }

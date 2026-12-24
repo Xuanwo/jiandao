@@ -65,6 +65,8 @@ export interface TranslateTextOptions {
   providerConfig: ProviderConfig
   extraHashTags?: string[]
   webPageContext?: WebPagePromptContext
+  /** The page summary is on, so `webPageContext` lacks one only when it was late or failed. */
+  expectsSummary?: boolean
   signal?: AbortSignal
 }
 
@@ -79,6 +81,7 @@ export async function translateTextCore(options: TranslateTextOptions): Promise<
     providerConfig,
     extraHashTags = [],
     webPageContext,
+    expectsSummary = false,
     signal,
   } = options
 
@@ -89,16 +92,17 @@ export async function translateTextCore(options: TranslateTextOptions): Promise<
 
   const normalizedWebPageContext = normalizeWebPagePromptContext(webPageContext)
 
-  const hashComponents = await buildWebPageHashComponents(
-    preparedText,
-    providerConfig,
-    { sourceCode: langConfig.sourceCode, targetCode: langConfig.targetCode },
-    normalizedWebPageContext,
-  )
+  const hashFor = async (context: WebPagePromptContext | undefined, ...tags: string[]) => {
+    const languages = { sourceCode: langConfig.sourceCode, targetCode: langConfig.targetCode }
+    return sha256Hex(...await buildWebPageHashComponents(preparedText, providerConfig, languages, context), ...extraHashTags, ...tags)
+  }
 
-  // Add extra hash tags for cache differentiation
-  hashComponents.push(...extraHashTags)
-  const hash = await sha256Hex(...hashComponents)
+  const hash = await hashFor(normalizedWebPageContext)
+  // Finds a translation that was made before the summary arrived. The tag keeps
+  // out translations made while the page summary was off.
+  const lateSummaryHash = expectsSummary
+    ? await hashFor({ ...normalizedWebPageContext, webSummary: undefined }, "lateSummary")
+    : undefined
   signal?.throwIfAborted()
 
   return await sendMessage("enqueueTranslateRequest", {
@@ -107,6 +111,7 @@ export async function translateTextCore(options: TranslateTextOptions): Promise<
     providerConfig,
     scheduleAt: Date.now(),
     hash,
+    lateSummaryHash,
     webTitle: normalizedWebPageContext?.webTitle,
     webDescription: normalizedWebPageContext?.webDescription,
     webContent: normalizedWebPageContext?.webContent,

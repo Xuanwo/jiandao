@@ -34,3 +34,20 @@ for (const [action, leave] of [
     })
   })
 }
+
+it("reader turns the translation off and on after a late summary: Given paragraphs that were translated without it, Then they come from the cache", async (test) => {
+  await withArticle(test, { delayMs: request => isSummary(request) ? 7_000 : 0 }, async (article, requests) => {
+    const blocks = article.locator(".jiandao-translated-block-content")
+    await blocks.nth(4).waitFor({ timeout: 15_000 })
+    await until(() => requests().some(request => isSummary(JSON.parse(request.body)) && request.closedAt), "the summary finished")
+    // The extension still has to store the summary it received.
+    await setTimeout(500)
+    const before = requests().length
+
+    await pressTranslateShortcut(article)
+    await blocks.first().waitFor({ state: "detached" })
+    await pressTranslateShortcut(article)
+    await blocks.nth(4).waitFor({ timeout: 4_000 })
+    assert.equal(requests().length, before)
+  })
+})

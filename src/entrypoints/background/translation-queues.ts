@@ -208,13 +208,14 @@ export function setUpWebPageTranslationQueue(): () => void {
   const { requestQueueFor, batchQueue, discardAbandoned } = createTranslationQueues(getTranslatePrompt, limits)
 
   onMessage("enqueueTranslateRequest", async (message) => {
-    const { data: { text, langConfig, providerConfig, scheduleAt, hash, webTitle, webDescription, webContent, webSummary } } = message
+    const { data: { text, langConfig, providerConfig, scheduleAt, hash, lateSummaryHash, webTitle, webDescription, webContent, webSummary } } = message
     // Before any await: a cancellation that arrives while the cache is read must reach this request.
     const signal = pageRequestSignal(message.sender)
 
     // Check cache first
     if (hash) {
       const cached = await cacheDb.translationCache.get(hash)
+        ?? (lateSummaryHash ? await cacheDb.translationCache.get(lateSummaryHash) : undefined)
       if (cached) {
         return cached.translation
       }
@@ -235,11 +236,10 @@ export function setUpWebPageTranslationQueue(): () => void {
 
     // Cache the translation result if successful
     if (result && hash) {
-      await cacheDb.translationCache.put({
-        key: hash,
-        translation: result,
-        createdAt: new Date(),
-      })
+      const createdAt = new Date()
+      await cacheDb.translationCache.put({ key: hash, translation: result, createdAt })
+      if (lateSummaryHash && !context.webSummary)
+        await cacheDb.translationCache.put({ key: lateSummaryHash, translation: result, createdAt })
     }
 
     return result

@@ -30,7 +30,7 @@ interface ProtocolMap {
   getTranslationProgressByTabId: (data: { tabId: number }) => TranslationProgress | null
   translationProgressChanged: (data: { tabId: number, progress: TranslationProgress }) => void
   // request
-  enqueueTranslateRequest: (data: { text: string, langConfig: Config["language"], providerConfig: ProviderConfig, scheduleAt: number, hash: string, webTitle?: string | null, webDescription?: string | null, webContent?: string | null, webSummary?: string | null }) => Promise<string>
+  enqueueTranslateRequest: (data: { text: string, langConfig: Config["language"], providerConfig: ProviderConfig, scheduleAt: number, hash: string, lateSummaryHash?: string, webTitle?: string | null, webDescription?: string | null, webContent?: string | null, webSummary?: string | null }) => Promise<string>
   // the sending frame stopped translating; its unfinished translation requests can be canceled
   cancelPageTranslationRequests: () => void
   getOrGenerateWebPageSummary: (data: { webTitle: string, webContent: string, providerConfig: ProviderConfig }) => Promise<string | null>
